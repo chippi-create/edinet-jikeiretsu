@@ -50,6 +50,8 @@ tr.open td{background:#EEF4FB}
 .sheetbar .btn.lite{background:#fff; color:var(--accent)}
 .sheetbar .msg{font-size:12px; color:var(--mute)}
 .sheetscroll{overflow-x:auto}
+.clauses{margin:0 0 16px; font-size:12px}
+.clauses summary{cursor:pointer; color:var(--accent); padding:6px 0}
 .sheet{border-collapse:collapse; min-width:0; width:auto; margin-bottom:14px; font-size:12px}
 .sheet td{border:1px solid #C5CEDA; padding:5px 8px; text-align:left; vertical-align:middle; white-space:pre-wrap; max-width:46em; min-width:9em}
 .detail .sheet td.k{background:var(--paper); width:13em; min-width:11em}
@@ -158,6 +160,18 @@ function sharesOf(t) {
   return { n: null };
 }
 
+// 条項の表示。有無と要点だけを出し、長い文は「条項の原文」で開く
+function clauseText(t, k) {
+  const c = (t.条項 || {})[k];
+  if (!c) return "";
+  if (c.有無 === "要確認") return "記載あり（原文を確認）";
+  if (c.有無 === "無") return k === "コール" && isCB(t) ? "新株予約権の取得条項は無（社債の繰上償還は届出書を確認）" : "無";
+  const pts = (c.要点 || []).filter((x) => x !== "会社の任意の取得なし");
+  const head = c.有無 === "一部" ? "無（会社の判断での取得はできない）" : `有${c.呼称 && c.呼称 !== k ? `（呼称：${c.呼称}）` : ""}`;
+  return head + (pts.length ? pts.map((x) => `\n・${x}`).join("") : "（詳細は原文）");
+}
+const CLAUSE_ROWS = [["行使指定", "行使指定"], ["停止指定", "停止指定"], ["行使コミット", "行使コミット条項"], ["コール", "コール（会社が取得）"], ["プット", "プット（割当先が取得を請求）"]];
+
 function issueRows(d) {
   const ts = d.回号 || [], base = d.基準株価 || null;
   const each = (label, f) => [label, ts.map((t) => { const v = f(t); return has(v) ? String(v) : "—"; })];
@@ -182,6 +196,7 @@ function issueRows(d) {
     const r = ratio(t.下限行使価額, t.当初行使価額, same ? t["下限_基準価格の何%"] : null);
     return `${yen(t.下限行使価額)}円${r ? `（当初行使価額×${r}％）` : ""}`; }));
   rows.push(each("行使価額修正条項", (t) => t.修正条項の文));
+  for (const [k, label] of CLAUSE_ROWS) rows.push(each(label, (t) => clauseText(t, k)));
   rows.push(all("借株の有無", d.貸株));
   const uses = d.資金使途 || [], priced = uses.filter((u) => has(u.金額));
   const unit = d.使途の単位 || "";
@@ -241,9 +256,28 @@ function plainText(blocks) {
   return blocks.map((b) => b.map((l) => l.flatMap((c) => [q(c.v), ...Array(c.span - 1).fill("")]).join("\t")).join("\r\n")).join("\r\n\r\n");
 }
 
+// 条項の原文。別ファイルなので、最初に開いたときだけ読み込む
+let clauseRaw = null;
+function clauseLines(d) {
+  const list = (clauseRaw || {})[d.docID] || [], many = (d.回号 || []).length > 1;
+  return CLAUSE_ROWS.flatMap(([k, label]) => list.filter((r) => r.条項 === k).map((r) =>
+    [{ v: label + (many && r.回号.length ? `\n第${r.回号.join("回・第")}回` : ""), span: 1, c: "k" }, { v: r.文, span: 1, c: "" }]));
+}
+async function openClauses(box, d) {
+  const out = box.querySelector(".clausebody");
+  if (!clauseRaw) {
+    out.textContent = "読み込み中…";
+    try { const r = await fetch("/ms_clauses.json"); if (!r.ok) throw 0; clauseRaw = await r.json(); }
+    catch { out.textContent = "原文を読み込めませんでした。もう一度開いてください。"; return; }
+  }
+  const lines = clauseLines(d);
+  out.innerHTML = lines.length ? `<div class="sheetscroll">${sheetHTML(lines)}</div>` : "読み取れた条項の原文はありません。";
+  box.querySelector("[data-copy]").hidden = !lines.length;
+}
+
 async function copySheets(id, which, msg) {
-  const s = sheetsOf(deals.find((x) => x.docID === id));
-  const blocks = which === "issue" ? [s.issue] : which === "company" ? [s.company] : [s.issue, s.company];
+  const deal = deals.find((x) => x.docID === id), s = sheetsOf(deal);
+  const blocks = which === "clauses" ? [clauseLines(deal)] : which === "issue" ? [s.issue] : which === "company" ? [s.company] : [s.issue, s.company];
   const html = excelHTML(blocks), text = plainText(blocks);
   let ok = false;
   try {
@@ -267,6 +301,9 @@ function sheetsBlock(d) {
       <button class="btn lite" data-copy="issue">発行概要だけ</button>
       <button class="btn lite" data-copy="company">会社概要だけ</button><span class="msg" aria-live="polite"></span></div>
     <h4>発行概要</h4><div class="sheetscroll">${sheetHTML(s.issue)}</div>
+    <details class="clauses"><summary>条項の原文を開く（行使指定・停止指定・行使コミット・コール・プット）</summary>
+      <div class="sheetbar"><button class="btn lite" data-copy="clauses" hidden>条項の原文をコピー（Excel用）</button><span class="msg" aria-live="polite"></span></div>
+      <div class="clausebody"></div></details>
     <h4>会社概要</h4><div class="sheetscroll">${sheetHTML(s.company)}</div></div>`;
 }
 
@@ -309,6 +346,9 @@ function render() {
   $("count").textContent = list.length ? `${list.length}件` : "該当する案件はありません";
   for (const b of $("tbl").querySelectorAll("[data-copy]")) {
     b.onclick = () => copySheets(b.closest(".sheets").dataset.doc, b.dataset.copy, b.parentElement.querySelector(".msg"));
+  }
+  for (const b of $("tbl").querySelectorAll("details.clauses")) {
+    b.ontoggle = () => { if (b.open) openClauses(b, deals.find((x) => x.docID === b.closest(".sheets").dataset.doc)); };
   }
   for (const tr of $("tbl").querySelectorAll("tr.deal")) {
     tr.onclick = () => { openId = openId === tr.dataset.id ? null : tr.dataset.id; render(); };

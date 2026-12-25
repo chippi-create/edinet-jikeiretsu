@@ -28,13 +28,14 @@ DATA = "data"
 DOC_DIR = os.path.join(DATA, "ms")
 STATE = os.path.join(DATA, "ms_state.json")
 OUT = os.path.join(DATA, "ms.json")
+OUT_CLAUSES = os.path.join(DATA, "ms_clauses.json")  # 条項の原文。一覧を軽くするため別にし、画面で開いたときだけ読む
 # どこから遡るか。空なら直近7日。
 MS_START = os.environ.get("MS_START", "").strip()
 MS_LIMIT = int(os.environ.get("MS_LIMIT", "150") or 150)
 TYPES = ("030", "040")
 # 読み取り（ms_parse）の版。読み方を直したら変える。版が違うMSワラントの書類は取り直して読み直す
 # （MSワラントの書類だけなので数は少ない）。
-PARSE_VERSION = "2026-12-25a 発行概要の表の項目（発行日・基準株価・修正条項の文・議決権総数・本店）、当初行使価額の書き方を追加"
+PARSE_VERSION = "2026-12-25b 条項（行使指定・停止指定・行使コミット・コール・プット）の有無と要点・原文を追加"
 MARK = re.compile(r"行使価額修正条項付|転換価額の修正")
 
 
@@ -253,6 +254,25 @@ def with_info(deals):
     return deals
 
 
+def merge_clauses(cur, orig):
+    """訂正届出書は訂正箇所だけのことがある。条項が読めないときは、元の届出書の同じ回号のものを使う。"""
+    raws = list(cur.get("条項の原文") or [])
+    if cur is orig or not orig.get("回号"):
+        return raws
+    base = {x["回号"]: x.get("条項") or {} for x in orig["回号"]}
+    taken = set()
+    for x in cur.get("回号", []):
+        c = x.get("条項") or {}
+        for key, o in base.get(x["回号"], {}).items():
+            if o.get("有無") in ("有", "一部") and (c.get(key) or {}).get("有無") in (None, "無", "要確認"):
+                c[key] = o
+                taken.add(key)
+        x["条項"] = c
+        for key in ("プット", "停止指定"):
+            x[key] = (c.get(key) or {}).get("有無")
+    return [r for r in raws if r["条項"] not in taken] + [r for r in orig.get("条項の原文") or [] if r["条項"] in taken]
+
+
 def build(st):
     """書類ごとの記録を案件にまとめる。訂正届出書は元の届出書（parentDocID）にひも付け、
     回号の数字が読めていれば訂正後の値を使う（条件決定日の後に数字が確定する型があるため）。"""
@@ -266,13 +286,14 @@ def build(st):
     for k, v in docs.items():
         if v["meta"]["docTypeCode"] == "040":
             fixes.setdefault(v["meta"].get("parentDocID") or "", []).append(v)
-    deals = []
+    deals, raw = [], {}
     for k, o in originals.items():
         fx = sorted(fixes.get(k, []), key=lambda v: v["meta"]["submitDateTime"] or "")
         cur = o
         for v in fx:
             if v.get("回号"):
                 cur = {**v, "meta": o["meta"]}
+        raw[k] = merge_clauses(cur, o)
         sec = (o["meta"]["secCode"] or "")[:4]
         deals.append({
             "docID": k, "訂正": [v["meta"]["docID"] for v in fx],
@@ -289,6 +310,7 @@ def build(st):
         if parent in seen or not fx:
             continue
         v = fx[-1]
+        raw[v["meta"]["docID"]] = v.get("条項の原文") or []
         deals.append({
             "docID": v["meta"]["docID"], "訂正": [], "訂正のみ": True,
             "提出日": (v["meta"]["submitDateTime"] or "")[:10], "コード": (v["meta"]["secCode"] or "")[:4],
@@ -301,6 +323,8 @@ def build(st):
     gen = time.strftime("%Y-%m-%dT%H:%M:%S+09:00", time.gmtime(time.time() + 9 * 3600))
     with open(OUT, "w", encoding="utf-8") as f:
         json.dump({"generated": gen, "deals": deals}, f, ensure_ascii=False, separators=(",", ":"))
+    with open(OUT_CLAUSES, "w", encoding="utf-8") as f:
+        json.dump({k: v for k, v in raw.items() if v}, f, ensure_ascii=False, separators=(",", ":"))
     return len(deals)
 
 

@@ -191,13 +191,9 @@ def parse_tranche(no, kind, s):
     m = re.search(DATE + r"[^。]{0,40}?「条件決定日」", s) or re.search(r"条件決定日[^。]{0,40}?" + DATE, s)
     r["条件決定日"] = ymd(m) if m else None
 
-    # プット（割当予定先・新株予約権者から会社に取得を求められる）
-    r["プット"] = "有" if re.search(
-        r"(?:割当予定先|新株予約権者|本新株予約権者|割当先)(?:は|が)[^。]{0,160}?(?:取得を請求|取得することを請求|取得するよう請求|買取り?を請求|買い取ることを請求)", s) else "無"
     r["修正条項の文"] = reset_text(s) if r["修正条項付"] else "なし（固定）"
     if r["評価額_1個当たり"] is None and kind == "新株予約権" and r["払込金額_新株予約権"] and r["発行数_個"]:
         r["評価額_1個当たり"] = round(r["払込金額_新株予約権"] / r["発行数_個"], 2)
-    r["停止指定"] = "有" if re.search(r"停止指定|行使停止", s) else "無"
     return r
 
 
@@ -324,6 +320,341 @@ def share_base(body):
 
 # ---- 届出書全体の項目 --------------------------------------------------------
 
+# ---- 行使指定・停止指定・行使コミット・プットの条項 ------------------------------
+# 呼び方は届出書ごとに違う（行使要請・行使指示、行使停止・不行使期間、買取請求など）。
+# 定義の文を探し、そこから条項の終わりまでを原文として切り出す。要点は決まった言い回しからだけ拾う。
+
+HOLDER = r"(?:割当予定先|割当先|引受人|買受人|新株予約権者|社債権者|EVO|EJS|マッコーリー|Long Corridor|LCAO|MAP246|CVI|証券|銀行|ファンド|キャピタル|組合|同社)"
+CAN = r"(?:でき(?:る|ます)|可能|行った場合|した場合|受けた場合|受けて|義務)"
+CLAUSE_SKIP = re.compile(r"ライツ|振替機関|貸出コミット|株価コミット|経営支援|組織再編行為をするため|当社に取得され|取得請求権付株式|"
+                         r"設計とはして|期間が存在しない|条項がない|リスク・?プレミアム|他の資金調達|大規模な第三者割当|単元未満|種類株式の発行による|"
+                         r"貴社|転換を制限|買取請求権\(取得条項\)|早期行使の要請")
+CLAUSE_STOP = re.compile(r"ライツ|他の資金調達|大規模な第三者割当|貴社")
+CLAUSES = {
+    "行使指定": {
+        "core": [r"当社による行使請求条項[^。]*当社が[^。]*行使を請求でき",
+                 r"(?:当社|発行会社)[^。]*前倒し[^。]*指示[^。]*" + CAN,
+                 r"当社[^。]*行使(?:す)?べき(?:旨|こと|本|数)[^。]*" + CAN,
+                 r"当社[^。]*(?:行使指定|行使要請|行使指示|行使の(?:指示|要請|指定)|行使(?:する(?:よう|こと|旨))?を?(?:指示|要請)(?:する|し|を))[^。]*" + CAN],
+        "skip": r"できない期間|停止|不行使",
+        "word": r"当社による行使請求条項|前倒し(?:行使)?指示|行使指定|行使要請|行使指示|行使の指示|行使の要請|行使を要請|行使を指示|行使すべき旨",
+        "names": ["行使請求条項", "行使前倒し指示", "前倒し指示", "前倒し行使指示", "行使指定", "行使要請", "行使指示"]},
+    "停止指定": {
+        "core": [r"当社[^。]*行使(?:する|を)?(?:こと)?(?:が|の)?でき(?:ない|ません)[^。]{0,3}期間[^。]*(?:指定|設定|通知|定め)",
+                 r"当社[^。]*(?:不行使期間|行使停止期間|停止指定期間|停止指定|停止要請|行使停止)[^。]*" + CAN,
+                 r"当社[^。]*行使(?:の|を)(?:一時的に|一時)?(?:停止|禁止)[^。]*(?:でき|可能)",
+                 HOLDER + r"[^。]*行使許可[^。]*(?:行使|行う)[^。]{0,8}でき(?:ない|ません)",
+                 r"当社[^。]*行使を行わないよう[^。]*(?:要請|請求|通知)"],
+        "skip": r"(?:停止指定|行使停止|停止要請|通知)を[^。]{0,20}(?:撤回|取り消)|将来に向かって撤回|この場合は、行使を停止する期間|行使指定期間|制限超過|有価証券上場規程|公表しないこと",
+        "word": r"行使許可を|停止指定|停止要請|行使停止|不行使期間|行使(?:の|を)(?:一時的に|一時)?停止|行使することができない期間",
+        "names": ["停止指定", "停止要請", "不行使期間", "行使停止", "行使許可"]},
+    "行使コミット": {
+        "core": [r"[^。]*(?:全部コミット|前半コミット|行使コミット|コミット期間|コミットメント期間|コミット条項|コミットメント条項)[^。]*",
+                 HOLDER + r"[^。]*(?:以内|まで)に[^。]*行使(?:する)?(?:こと)?(?:を|に)(?:約|コミット|誓約|合意)[^。]*",
+                 HOLDER + r"[^。]*(?:以内|まで)に[^。]*行使する義務[^。]*"],
+        "skip": r"行使指定|行使要請|行使指示|指示を受け|停止指定に|付されていない|定められておらず|既に割当数の|お知らせ」",
+        "word": r"全部コミット|行使コミット|コミット(?:メント)?条項|コミット(?:メント)?期間",
+        "names": ["全部コミット", "前半コミット", "行使コミット", "コミットメント条項", "コミット条項"]},
+    "プット": {
+        "core": [HOLDER + r"[^。]*(?:取得|買取り?|買い?取る|買い取り)(?:する)?(?:こと|よう|旨)?(?:を|に)?[^。]{0,14}?請求[^。]*(?:でき|有し|有する|した場合|場合に)",
+                 r"取得請求権[^。]{0,12}当社は、[^。]*残存する[^。]*買い取り?ます",
+                 r"当社は、[^。]*残存する[^。]*(?:割当予定先|割当先|引受人)[^。]{0,8}から買い取(?:ります|る)(?!こと)",
+                 r"行使期間の末日に残存する[^。]*買い取る買戻し条項",
+                 r"(?:取得請求|買取請求)[^。]{0,40}?" + HOLDER + r"[^。]*(?:でき|有し|有する|場合)"],
+        "skip": r"取得条項付|調整後行使価額|種類株|優先株|議決権の数|議決権総数|総議決権|株主間契約|株式の処分",
+        "word": r"買取請求|取得請求(?!権付|権を付与)|取得を請求|買い取ることを請求|買取を請求",
+        "names": ["取得請求", "買取請求", "買戻"]},
+}
+HEADING = re.compile(r"^\s*(?:<[^>]{2,60}>|\(?\d{1,2}\)?[.)]?\s*(?:本?新株予約権の|割当予定先による|当社による|第\d+回)?[^、。]{0,24}?"
+                     r"(?:停止|取得|譲渡|行使制限|制限超過|行使指定|行使要請|コミット|買取|ロックアップ|優先|不行使|先買|スキーム|理由|特徴|メリット|デメリット|留意|下限|修正))")
+
+
+def past_only(x, year):
+    """過去に出した回の説明（日付がすべて届出の年より前）なら True。"""
+    ys = [int(y) for y in re.findall(r"(20\d\d)年\s*\d+月", x)]
+    return bool(year and ys and max(ys) < year)
+
+
+def clause_text(sents, key, body_year=None):
+    """条項の原文。定義の文から、同じ条項の説明が続くところまで（最大900字ほど）。"""
+    c = CLAUSES[key]
+    cores = [re.compile(p) for p in c["core"]]
+    word, skip = re.compile(c["word"]), re.compile(c["skip"])
+    best = None
+    for i, x in enumerate(sents):
+        if key == "行使コミット" and (past_only(x, body_year) or (i and past_only(sents[i - 1], body_year))):
+            continue
+        if len(x) > 1200 or CLAUSE_SKIP.search(x):
+            continue
+        if not any(p.search(x) for p in cores) or skip.search(x):
+            continue
+        # 定義らしさ：「以下「…」という」、期間や通知の数字、後ろに同じ言葉の文が続くこと
+        near = sum(bool(word.search(y)) for y in sents[i + 1:i + 5])
+        sc = (4 if re.search(r"以下、?「[^」]*(?:停止|不行使|行使指|行使要|コミット|取得請|買取請)", x) else 0)
+        sc += 2 if HEADING.search(x) and word.search(x[:60]) else 0
+        sc += 0 + (2 if re.search(r"\d+\s*(?:連続)?(?:取引日|日|か月|ヶ月|回)", x) else 0) + near
+        sc -= 3 if re.search(r"^\s*\(?i\)|^\s*・本|仮に|詳細|記載のとおり|ため、|により、?急激|柔軟|メリット|欄を参照", x) else 0
+        if best is None or sc > best[0]:
+            best = (sc, i)
+    if best is None:
+        return None
+    i = best[1]
+    out = sents[i]
+    for y in sents[i + 1:i + 9]:
+        if HEADING.search(y) or CLAUSE_STOP.search(y) or len(out) + len(y) > 1100:
+            break
+        out += y
+    return out.strip()
+
+
+def commit_facts(s, no=None):
+    """行使コミットの要点。期限と数量は必ず同じ文の組で拾う（「7月末までに一部、9月末までに全部」を混ぜない）。"""
+    sents = [x for x in s.split("。") if x.strip()]
+    span = r"(\d+)\s*(計算対象日|価格算定日|取引日)(?:\([^)]*\))?(?:の期間|以内|目の日)"
+
+    def limit(x):
+        ds = re.findall(DATE + r"(?:\([^)]*\))*(?:までの|まで|を末日|に、原則として)", x)
+        if len(ds) == 1:
+            return f"{ds[0][0]}年{int(ds[0][1])}月{int(ds[0][2])}日まで"
+        m = re.findall(span, x)
+        if not ds and len(m) == 1:
+            return f"{m[0][0]}{m[0][1]}以内"
+        if not ds and re.search(r"行使期間の末日(?:\([^)]*\))?までの期間", x):
+            return "行使期間の末日まで"
+        return None
+    defs = {}
+    for x in sents:
+        m = re.match(r"\s*(?:なお、)?「([^」]*コミット期間)」とは", x)
+        if m:
+            defs[m.group(1)] = limit(x)
+    out, extra = [], []
+    for x in sents:
+        ns = set(re.findall(r"第(\d+)回新株予約権", x))
+        if no and ns and str(no) not in ns:
+            continue
+        if re.match(r"\s*(?:なお、)?「", x) or re.search(r"免除|これにより|かかる|延長され|以上より", x):
+            continue
+        if not re.search(r"行使(?:する|の)?[^。]{0,24}(?:確約|約し|約する|ものとし|ものとする|設計|こととされ|をすること)|行使を行うもの", x):
+            continue
+        # 1文に組が2つあるもの（「全てを行使するものとし、そのうち…は」）は前半だけ
+        x = x.split("そのうち")[0]
+        cond = ""
+        m = re.search(r"終値が、?(\d+)取引日連続して\s*([\d,]+)\s*円[^。]*?超え", x)
+        if m:
+            cond = f"終値が{m.group(1)}取引日連続で{m.group(2)}円を超えたら"
+        m = re.search(r"行使価額の\s*(\d+)\s*%[^。]{0,20}?(?:超過|上回|超え)", x)
+        if m and not cond:
+            cond = f"終値が行使価額の{m.group(1)}%を超えたら"
+        if re.search(r"行使価額修正選択決議がなされた", x):
+            cond = "行使価額の修正を選んだら"
+        lim = limit(x) or next((v for k, v in defs.items() if k in x and v), None)
+        a = re.search(r"([\d,]{3,}\s*(?:株|個|円))\s*(?:\([^)]*\))?\s*(?:相当分|に相当する数|に対応する数)?\)?\s*以上", x) or \
+            re.search(r"([\d,]{3,}\s*個)(?:\([^)]*\))?(?:を|の)行使", x)
+        v = re.search(r"出来高の\s*(\d+)\s*%を上限", x)
+        if a:
+            amt = a.group(1).replace(" ", "") + ("分" if a.group(1)[-1] in "株円" else "") + ("以上" if "以上" in a.group(0) else "")
+        elif v:
+            amt = f"出来高の{v.group(1)}%を上限に"
+        elif re.search(r"(?:全て|すべて|全部)(?:の本?新株予約権)?を?[^。]{0,8}行使", x):
+            amt = "全部"
+        else:
+            continue
+        t = cond + ("、" if cond and lim else "") + (lim.replace("まで", "までに").replace("以内", "以内に") if lim else "") + amt + ("" if amt.endswith("に") else "を") + "行使"
+        if t not in out:
+            out.append(t)
+    key = lambda t: tuple(int(v) for v in re.match(r"(\d+)年(\d+)月(\d+)日", t).groups()) if re.match(r"\d+年\d+月\d+日", t) else (9999,)
+    out.sort(key=key)
+    if re.search(r"期間は[^。]{0,20}延長|延長され", s):
+        extra.append("売買停止などで延長あり")
+    if re.search(r"義務[^。]{0,20}(?:消滅|免除)|免除条件", s):
+        extra.append("義務がなくなる条件あり")
+    return out + extra
+
+
+def short_facts(key, s, no=None):
+    """要点。原文の決まった言い回しから拾えたものだけを並べる。拾えなければ空。"""
+    f = []
+    D = r"(\d+)\s*(連続)?(取引日|営業日|銀行営業日|暦日|日|か月|ヶ月|週間)"
+    if key == "行使指定":
+        if "前倒し" in s:
+            return ["会社の指示で行使の開始を早められる"]
+        m = re.search(r"行使価額を\s*(\d+)\s*%[^。]{0,12}超えて上回", s)
+        if m:
+            f.append(f"株価が行使価額を{m.group(1)}%超上回ったとき")
+        m = re.search(r"平均出来高の一定割合\((\d+)%\)を上限", s)
+        if m:
+            f.append(f"1回の上限：平均出来高の{m.group(1)}%")
+        m = re.search(r"(?:翌取引日|当日を含みます?|当該日を含みません|日)[^。]{0,20}?から(?:起算して)?\s*" + D + r"(?:後の日まで|以内|を経過する日まで)", s) or \
+            re.search(D + r"(?:以内|後の日まで)[^。]{0,80}?行使", s)
+        if m:
+            f.append(f"指定から{m.group(1)}{m.group(3)}以内に行使")
+        m = re.search(r"平均出来高[^。]{0,30}?に?\s*(\d+)\s*を乗じ", s) or re.search(r"平均出来高[^。]{0,20}?の\s*(\d+)\s*倍", s)
+        m2 = re.search(r"(?:上場株式数|発行済株式総数|発行済普通株式総数)の\s*(\d+(?:\.\d+)?)\s*%", s)
+        lim = ([f"平均出来高×{m.group(1)}"] if m else []) + ([f"{m2.group(0)}"] if m2 else [])
+        if lim:
+            f.append("1回の上限：" + ("と".join(lim) + "の小さい方" if len(lim) > 1 else lim[0]))
+        m = re.search(r"(下限行使価額|当初行使価額|行使価額)の\s*(\d+)\s*%[^。]{0,40}?(下回っていない|以上|上回|超過)", s)
+        if m:
+            f.append(f"株価が{m.group(1)}の{m.group(2)}%{'以上' if m.group(3) in ('下回っていない', '以上') else '超'}のとき")
+        m = re.search(r"出来高の\s*(\d+)\s*%", s)
+        if m:
+            f.append(f"上限は出来高の{m.group(1)}%")
+        if not any("以内に行使" in x for x in f) and re.search(r"期間は当社の裁量", s):
+            f.append("期間は会社が決める")
+        if re.search(r"最大限努力", s):
+            f.append("割当先は努力義務")
+    elif key == "停止指定":
+        if re.search(r"行使許可[^。]*(?:ない|ません)", s) and not re.search(r"停止|不行使", s.split("。")[0]):
+            m = re.search(DATE + r"までの間", s)
+            part = re.search(r"(半数|[\d,]+個)について", s)
+            return [(f"{m.group(1)}年{int(m.group(2))}月{int(m.group(3))}日まで、" if m else "") + (f"{part.group(1)}は" if part else "") + "会社の許可がないと行使できない"]
+        if re.search(r"任意の期間を指定", s):
+            f.append("任意の期間を指定できる")
+        elif re.search(r"いつでも", s):
+            f.append("いつでも停止できる")
+        m = re.search(r"(\d+)\s*(週間|日)前まで", s)
+        if m:
+            f.append(f"{m.group(1)}{m.group(2)}前までに通知")
+        m = re.search(r"1年間[^。]{0,60}?累計\s*(\d+)\s*取引日", s)
+        if m:
+            f.append(f"1年に累計{m.group(1)}取引日まで")
+        m = re.search(r"通知した日の\s*(\d+取引日後|翌々?取引日)から", s)
+        if m:
+            f.append(f"通知の{m.group(1)}から効力")
+        if re.search(r"随時、?何(?:度|回)でも|何(?:度|回)でも", s):
+            f.append("回数の制限なし")
+        else:
+            m = re.search(r"(?:最大|合計)\s*(\d+)\s*回|(\d+)\s*回(?:まで|に限り|を限度)", s)
+            if m:
+                f.append(f"{m.group(1) or m.group(2)}回まで")
+        m = re.search(r"(?:1回(?:当たり|あたり)の[^。]{0,20}?期間は、?|連続する|期間は、?(?:最大|最長)?)\s*" + D + r"(?:間)?(?:以下|以内|を限度|まで|を超えない)", s)
+        if m:
+            f.append(f"1回{m.group(1)}{m.group(2) or ''}{m.group(3)}まで")
+        m = re.search(r"払込期日(?:から|の)?\s*(\d+)\s*(か月|ヶ月|取引日)(?:を経過した日以降|後以降|後)", s)
+        if m:
+            f.append(f"払込期日の{m.group(1)}{m.group(2)}後から")
+        m = re.search(r"(?:遡って|の)\s*(\d+)\s*(取引日|営業日)前(?:の日)?まで", s) or re.search(r"(?:少なくとも)?\s*(\d+)\s*(取引日|営業日)前まで", s)
+        if m:
+            f.append(f"{m.group(1)}{m.group(2)}前までに通知")
+    elif key == "行使コミット":
+        f = commit_facts(s, no)
+    elif key == "プット":
+        m = re.search(r"(?:いずれかの)?\s*(\d+)\s*連続取引日[^。]{0,160}?(下限(?:行使|転換)価額|\d[\d,.]*円)[^。]{0,90}?下回", s)
+        if m:
+            f.append(f"{m.group(1)}取引日連続で終値が{m.group(2)}を下回った場合")
+        m = re.search(r"(\d+)\s*取引日連続して[^。]{0,40}?行使価額[^。]{0,90}?の\s*(\d+)\s*%[^。]{0,40}?下回", s)
+        if m:
+            f.append(f"{m.group(1)}取引日連続で終値が行使価額の{m.group(2)}%を下回った場合")
+        elif not f and re.search(r"終値が[^。]{0,30}下限行使価額を下回", s):
+            f.append("終値が下限行使価額を下回った場合")
+        if re.search(r"残存する[^。]*買い取(?:ります|る)(?!こと)", s):
+            f.append("期間末に残った分を会社が買い取る")
+        if re.search(r"契約が解除", s):
+            f.append("契約が解除された場合")
+        m = re.search(r"行使(?:可能)?期間(?:の)?(?:満了|末日|最終日)の?[^。]{0,12}?(\d+)\s*(か月|ヶ月|取引日|日)前", s)
+        if m:
+            f.append(f"行使期間満了の{m.group(1)}{m.group(2)}前に残っている場合")
+        if re.search(r"上場廃止|監理銘柄|整理銘柄", s):
+            f.append("監理銘柄・上場廃止など")
+        if re.search(r"虚偽|違反", s):
+            f.append("表明保証・契約の違反")
+        if re.search(r"売買代金|平均売買出来高", s):
+            f.append("売買の急減")
+        if re.search(r"払込金額(?:相当額|と同額|にて|で|と)|発行価額と同額|払込価額と同額", s):
+            f.append("払込金額で取得")
+    return f
+
+
+def clauses(body, nos, year=None, cbs=()):
+    """条項ごとに、回号ごとの {"有無", "呼称", "要点"} と原文。言葉だけ出て定義の文が無いものは「要確認」。
+    原文が一部の回号だけを名指ししているときは、ほかの回号には、その回号を名指しした文があるときだけ付ける。"""
+    b = flat(body).replace("。)", ")").replace("。）", "）")
+    # 「…除きます)2 当社からの行使停止要請当社は、」のように、句点なしで次の見出しが続くところでも区切る
+    cut = re.sub(r"\)(?=\s*\d{1,2}\s*[^\d\s、。()%円株個取年月日回][^、。()]{2,34}?(?:当社は|割当予定先は|割当先は|各割当予定先は|マッコーリーは)、)", ")\0", b)
+    sents = [x for x in re.findall(r"[^。\0]*。|[^。\0]+(?=\0|$)", cut) if x.strip()]
+    per, raws = {n: {} for n in nos}, []
+    for key, c in CLAUSES.items():
+        s = clause_text(sents, key, year)
+        if not s:
+            left = [x for x in sents if re.search(c["word"], x) and not CLAUSE_SKIP.search(x)
+                    and not re.search(c["skip"], x) and not re.search(r"付され(?:て|)い?(?:ない|ません)|ありません|おりません|定めない", x)]
+            for n in nos:
+                per[n][key] = {"有無": "要確認" if left else "無"}
+            if left:
+                raws.append({"条項": key, "回号": [], "文": left[0][-500:]})
+            continue
+        cnt = {n: b.count(n) for n in c["names"]}
+
+        def entry(t, n):
+            name = next((n for n in c["names"] if n in t), None) or (max(cnt, key=cnt.get) if any(cnt.values()) else None)
+            return {"有無": "有", "呼称": name, "要点": short_facts(key, t, n)}
+        # どの回号の条項かは、定義の文（最初の1文）の名指しで決める。続きの文には別の回号の話が混ざる
+        head = s.split("。")[0]
+        named = {int(x) for x in re.findall(r"第(\d+)回(?:新株予約権|及び|、|乃至|ないし|から)", head)}
+        for a, z in re.findall(r"第(\d+)回(?:新株予約権)?(?:乃至|ないし|から)第(\d+)回", head):
+            named |= set(range(int(a), int(z) + 1))
+        named &= set(nos)
+        # 「3 新株予約権の買戻 第5回新株予約権の買取契約と同様の内容を定めます」：ほかの回号にも同じ条項がある
+        if re.search(rf"(?:{c['word']}|{'買戻' if key == 'プット' else c['word']})[^。]{{0,6}}第\d+回新株予約権の[^。]{{0,12}}同様の内容", b):
+            named = set()
+        # 社債と新株予約権を同時に出す案件で、社債に触れていない条項は新株予約権だけのもの
+        if not named and cbs and set(cbs) != set(nos) and not re.search(r"社債|転換|CB", s if key == "プット" else head):
+            named = set(nos) - set(cbs)
+        for n in nos:
+            if not named or n in named:
+                per[n][key] = entry(s, n)
+                continue
+            own = [x for x in sents if f"第{n}回" in x and not any(f"第{k}回" in x for k in named)]
+            t = clause_text(own, key, year)
+            per[n][key] = entry(t, n) if t else {"有無": "無"}
+            if t:
+                raws.append({"条項": key, "回号": [n], "文": t})
+        raws.append({"条項": key, "回号": sorted(named), "文": s})
+    return per, raws
+
+
+def call_clause(s, body="", no=None):
+    """コール（会社が新株予約権を取得できる条項）。回号ごとの「取得の事由及び取得の条件」の欄。"""
+    m = re.search(r"新株予約権の取得の事由(?:及び|および)取得の条件\s*｜([\s\S]*?)｜\s*新株予約権の譲渡に関する事項\s*｜", s)
+    t = flat(m.group(1)) if m else None
+    if t is None:
+        m = re.search(r"新株予約権の取得の事由(?:及び|および)取得の条件(?!」)(.*?)新株予約権の譲渡に関する事項(?!」)", flat(s))
+        if not m:
+            m = re.search(rf"[^。]*第{no}回新株予約権に(?:は|つき、?)取得条項は付され(?:て|)(?:おりません|いません|ていない)[^。]*。", flat(body)) if no else None
+            return {"有無": "無", "原文": m.group(0).strip()} if m else {"有無": "要確認"}
+        t = m.group(1)
+    sents = [x + "。" for x in t.replace("。)", ")").split("。") if x.strip()]
+    if re.match(r"\s*(?:該当事項|該当なし|なし)", t) or (re.search(r"取得を可能とする条項は付されていない", t) and not re.search(r"取得する。", t)):
+        return {"有無": "無", "原文": t[:300]}
+    opt = next((x for x in sents if re.search(r"取締役会|代表取締役|当社は", x) and re.search(r"でき(?:る|ます)", x)
+                and not re.search(r"組織再編|消滅会社|完全子会社|合併|上場廃止|行使ができなくなった", x)), None) or \
+        next((x for x in sents if re.search(r"当社取締役会が[^。]*(?:定めた|決議した)場合[^。]*取得する。", x)
+              and not re.search(r"消滅会社|完全子会社|合併契約|上場廃止|承認決議", x)), None)
+    f = []
+    if opt and "決議することができる" in opt and sents.index(opt) + 1 < len(sents):
+        opt += sents[sents.index(opt) + 1]  # 「取得を決議できる。…通知を20営業日前までに行うことにより…」と2文に分かれる型
+    if opt:
+        m = re.search(r"払込期日(?:の翌日|から\s*\d+\s*(?:か月|ヶ月)[^。、]{0,8}|の\s*\d+[^。、]{0,8})以降|割当日(?:の翌日|から[^。、]{0,16})?以降、?(?:いつでも)?", opt)
+        if m:
+            f.append(re.sub(r"、.*$", "", m.group(0)))
+        m = re.search(r"(\d+)\s*(週間|取引日|営業日|暦日|日|か月|ヶ月)(?:以上)?前", opt)
+        if m:
+            f.append(f"{m.group(1)}{m.group(2)}前までに通知")
+        f.append("全部又は一部" if re.search(r"全部(?:又は|または|若しくは)一部|一部を取得する場合", opt) else "全部" if re.search(r"全部|全て|すべて", opt) else "")
+        m = re.search(r"1個(?:当たり|につき|あたり)\s*([\d,]+)\s*円", opt)
+        f.append("払込金額で取得" if re.search(r"払込金額|発行価額|払込価額|発行価格", opt) else f"1個{m.group(1)}円で取得" if m else "")
+    else:
+        f.append("会社の任意の取得なし")
+        if re.search(r"合併|組織再編|株式交換|上場廃止|監理銘柄", t):
+            f.append("組織再編・上場廃止などのとき取得")
+        m = re.search(r"当社は、?" + DATE + r"に、?[^。]*取得する。", t)
+        if m:
+            f.append(f"{m.group(1)}年{int(m.group(2))}月{int(m.group(3))}日に残り全部を取得")
+        elif re.search(r"行使期間の(?:末日|満了|最終日)", t):
+            f.append("期間末に残った分を取得")
+    return {"有無": "有" if opt else "一部", "要点": [x for x in f if x], "原文": t[:2500]}
+
+
 def parse_deal(text):
     t = norm(text)
     i = t.find("第一部")
@@ -416,7 +747,23 @@ def parse_deal(text):
             d["貸株"], d["貸株の内容"] = "有", lend[0].strip()[-200:]
         elif head or none:
             d["貸株"] = "無"
-    d["回号"] = [parse_tranche(no, kind, s) for no, kind, s in tranches(body)]
+    trs = tranches(body)
+    d["回号"] = [parse_tranche(no, kind, s) for no, kind, s in trs]
+    # 条項（行使指定・停止指定・行使コミット・コール・プット）は注記にまとめて書かれるので、本文全体から読む
+    per, raws = clauses(body, list(dict.fromkeys(no for no, _, _ in trs)), int(d["決議日"][:4]) if d["決議日"] else None,
+                        [no for no, kind, _ in trs if kind != "新株予約権"])
+    for x, (no, kind, s) in zip(d["回号"], trs):
+        c = {k: dict(v) for k, v in per[no].items()}
+        c["コール"] = call_clause(s, body, no)
+        raw = c["コール"].pop("原文", None)
+        same = next((r for r in raws if r["条項"] == "コール" and r["文"] == raw), None)
+        if same:
+            same["回号"].append(no)
+        elif raw:
+            raws.append({"条項": "コール", "回号": [no], "文": raw})
+        x["条項"] = c
+        x["プット"], x["停止指定"] = c["プット"]["有無"], c["停止指定"]["有無"]
+    d["条項の原文"] = raws
     # 発行概要・会社概要の表のための項目
     init = next((x["当初行使価額"] for x in d["回号"] if x["修正条項付"] and x["当初行使価額"]),
                 next((x["当初行使価額"] for x in d["回号"] if x["当初行使価額"]), None))

@@ -277,6 +277,12 @@ def main():
             body = f.read()
         with open(os.path.join(SITE, "ms.json"), "w", encoding="utf-8") as f:
             f.write(body)
+        cl_src = os.path.join(HERE, "data", "ms_clauses.json")  # 条項の原文（画面で開いたときに読む）
+        if os.path.exists(cl_src):
+            with open(cl_src, encoding="utf-8") as f:
+                body = f.read()
+            with open(os.path.join(SITE, "ms_clauses.json"), "w", encoding="utf-8") as f:
+                f.write(body)
         os.makedirs(os.path.join(SITE, "ms"), exist_ok=True)
         with open(os.path.join(HERE, "ms.html"), encoding="utf-8") as f:
             page = f.read()

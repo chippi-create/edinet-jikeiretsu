@@ -100,13 +100,13 @@ const COLS = [
   ["コード", (d) => d.コード, "l"],
   ["会社名", (d) => d.会社名, "l name"],
   ["回号", (d, t) => `第${t.回号}回${t.種類 === "新株予約権付社債" ? "（CB）" : ""}`, "l"],
-  ["割当予定先", (d) => d.割当予定先, "l name"],
+  ["割当先", (d, t) => holderText(d, t), "l name"],
   ["潜在株式数", (d, t) => yen(t.潜在株式数)],
   ["希薄化率", (d) => pct(d.希薄化率, 2)],
   ["評価額（1株）", (d, t) => val(t.評価額_1株当たり)],
   ["当初行使価額", (d, t) => val(t.当初行使価額)],
   ["修正（基準の何%）", (d, t) => t["修正_基準価格の何%"] === null || t["修正_基準価格の何%"] === undefined ? "—" : `${t["修正_基準価格の何%"]}%`],
-  ["修正の型", (d, t) => val(t.修正の型), "l"],
+  ["修正の型", (d, t) => t.修正条項の要約 || val(t.修正の型), "l"],
   ["修正時の端数", (d, t) => val(t.修正時の端数処理), "l"],
   ["下限行使価額", (d, t) => val(t.下限行使価額)],
   ["下限（基準の何%）", (d, t) => t["下限_基準価格の何%"] === null || t["下限_基準価格の何%"] === undefined ? "—" : `${t["下限_基準価格の何%"]}%`],
@@ -160,6 +160,9 @@ function sharesOf(t) {
   return { n: null };
 }
 
+// 割当先。回号ごとに読めていればその回号の分だけ。かっこ書き（読み仮名や登録番号）は省く
+const holderText = (d, t) => String((t && t.割当先) || d.割当予定先 || "").replace(/\s*[（(][^（）()]*[)）]/g, "");
+
 // 条項の表示。有無と要点だけを出し、長い文は「条項の原文」で開く
 function clauseText(t, k) {
   const c = (t.条項 || {})[k];
@@ -182,10 +185,10 @@ function issueRows(d) {
   rows.push(each("発行日", (t) => jdate(t.発行日)));
   rows.push(each("権利行使期間", (t) => t.行使終了日 ? `${jdate(t.行使開始日)}～${jdate(t.行使終了日)}` : ""));
   rows.push(all("基準株価", base ? `${yen(base.値)}円${base.日 ? `（${jdate(base.日)}終値）` : ""}` : ""));
-  rows.push(all("割当予定先", d.割当予定先));
+  rows.push(each("割当先", (t) => holderText(d, t) + (ts.length > 1 && !t.割当先 && /、/.test(d.割当予定先 || "") ? "（回号ごとの内訳は届出書を確認）" : "")));
   rows.push(each("調達予定額", (t) => { const s = sharesOf(t).n; return s && t.当初行使価額 ? `${yen(Math.round(s * t.当初行使価額))}円` : ""; }));
   rows.push(each("発行価額", (t) => !has(t.払込金額_新株予約権) ? "" : `${yen(t.払込金額_新株予約権)}円`
-    + (!isCB(t) && has(t.評価額_1個当たり) ? `（予約権1個当たり${yen(t.評価額_1個当たり)}円）` : "")));
+    + (!isCB(t) && has(t.評価額_1個当たり) ? `（1個当たり${yen(t.評価額_1個当たり)}円${t["1個当たり株数"] ? `、1個＝${yen(t["1個当たり株数"])}株、1株当たり${yen(+(t.評価額_1個当たり / t["1個当たり株数"]).toFixed(2))}円` : ""}）` : "")));
   rows.push(each("発行予定株数", (t) => { const s = sharesOf(t); return s.n ? `${yen(s.n)}株${s.calc ? "（総額÷当初転換価額）" : ""}` : ""; }));
   rows.push(each("希薄化率", (t) => { const s = sharesOf(t).n; return s && d.議決権総数 ? `${(s / (d.議決権総数 * 100) * 100).toFixed(2)}%` : ""; }));
   rows.push(each("当初行使価額", (t) => { if (!has(t.当初行使価額)) return "";
@@ -195,9 +198,9 @@ function issueRows(d) {
     const same = base && base.値 === t.当初行使価額;
     const r = ratio(t.下限行使価額, t.当初行使価額, same ? t["下限_基準価格の何%"] : null);
     return `${yen(t.下限行使価額)}円${r ? `（当初行使価額×${r}％）` : ""}`; }));
-  rows.push(each("行使価額修正条項", (t) => t.修正条項の文));
+  rows.push(each("行使価額修正条項", (t) => t.修正条項の要約 || t.修正条項の文));
   for (const [k, label] of CLAUSE_ROWS) rows.push(each(label, (t) => clauseText(t, k)));
-  rows.push(all("借株の有無", d.貸株));
+  rows.push(all("借株の有無", d.貸株 === "記載あり" ? "記載あり（届出書を確認）" : d.貸株 || "記載なし"));
   const uses = d.資金使途 || [], priced = uses.filter((u) => has(u.金額));
   const unit = d.使途の単位 || "";
   rows.push(all("資金使途", (priced.length ? priced : uses).map((u) => {
@@ -258,9 +261,10 @@ function plainText(blocks) {
 
 // 条項の原文。別ファイルなので、最初に開いたときだけ読み込む
 let clauseRaw = null;
+const RAW_ROWS = [["行使価額修正条項", "行使価額修正条項"], ...CLAUSE_ROWS];
 function clauseLines(d) {
   const list = (clauseRaw || {})[d.docID] || [], many = (d.回号 || []).length > 1;
-  return CLAUSE_ROWS.flatMap(([k, label]) => list.filter((r) => r.条項 === k).map((r) =>
+  return RAW_ROWS.flatMap(([k, label]) => list.filter((r) => r.条項 === k).map((r) =>
     [{ v: label + (many && r.回号.length ? `\n第${r.回号.join("回・第")}回` : ""), span: 1, c: "k" }, { v: r.文, span: 1, c: "" }]));
 }
 async function openClauses(box, d) {
@@ -301,7 +305,7 @@ function sheetsBlock(d) {
       <button class="btn lite" data-copy="issue">発行概要だけ</button>
       <button class="btn lite" data-copy="company">会社概要だけ</button><span class="msg" aria-live="polite"></span></div>
     <h4>発行概要</h4><div class="sheetscroll">${sheetHTML(s.issue)}</div>
-    <details class="clauses"><summary>条項の原文を開く（行使指定・停止指定・行使コミット・コール・プット）</summary>
+    <details class="clauses"><summary>条項の原文を開く（行使価額修正条項・行使指定・停止指定・行使コミット・コール・プット）</summary>
       <div class="sheetbar"><button class="btn lite" data-copy="clauses" hidden>条項の原文をコピー（Excel用）</button><span class="msg" aria-live="polite"></span></div>
       <div class="clausebody"></div></details>
     <h4>会社概要</h4><div class="sheetscroll">${sheetHTML(s.company)}</div></div>`;
@@ -336,7 +340,7 @@ function render() {
         COLS.map(([h, f, c]) => {
           let v = esc(f(d, t));
           if (h === "会社名" && i === 0) v += (d.ASR ? `<span class="tag">ASR</span>` : "") + (d.訂正?.length ? `<span class="tag">訂正あり</span>` : "");
-          if (i && ["決議日", "コード", "会社名", "割当予定先", "希薄化率", "貸株", "複数回号", "払込金額の総額", "発行諸費用の概算額", "発行諸費用率", "差引手取概算額"].includes(h)) v = "";
+          if (i && ["決議日", "コード", "会社名", "希薄化率", "貸株", "複数回号", "払込金額の総額", "発行諸費用の概算額", "発行諸費用率", "差引手取概算額"].includes(h)) v = "";
           return `<td class="${c || ""}">${v}</td>`;
         }).join("") + `</tr>`;
     });

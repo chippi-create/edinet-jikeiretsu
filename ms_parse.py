@@ -655,6 +655,189 @@ def call_clause(s, body="", no=None):
     return {"有無": "有" if opt else "一部", "要点": [x for x in f if x], "原文": t[:2500]}
 
 
+def reset_short(s, each_exercise=False):
+    """行使価額修正条項を1行にする。いつ・何を基準に・何％か。読み取れないときは None（画面は全文を出す）。"""
+    if not s:
+        return None, None
+    price = r"(?:終値|出来高加重平均価格|VWAP|売買高加重平均価格)"
+    # 初回だけ別の決め方をする型は、2回目以降（最後に出てくる決め方）を見る
+    tail = re.split(r"2回目以降の?(?:行使価額の)?修正(?:では|において)", s)[-1]
+    tail = re.sub(r"^.*?当初(?:行使|転換)価額は、[^。]*?(?:取締役会|とし|とする|とします)[^。]*。", "", tail) or tail
+    avg = "VWAP" if re.search(r"出来高加重平均価格|VWAP|売買高加重平均価格", tail) else "終値"
+    bare = re.sub(r"(?:出来高|売買高)加重平均価格", "VWAP", tail)
+    base = None
+    # 何日分か。「うちの最も低い値」「最安値」は平均ではない
+    kind = "の最安値" if re.search(r"最も(?:低い|安い)(?:値|価格)|最安値", bare) else "の平均" if "平均" in bare else ""
+    m = re.search(r"(\d+)\s*(?:連続)?(取引日|営業日)(?:間|各日)?(?:の|に|における)", bare) if kind else None
+    m1 = re.search(r"(\d+)\s*[かヶカ]月(?:間)?の", bare) if kind == "の平均" else None
+    low = re.search(r"いずれか低い", bare)
+    if low:
+        return None, None  # 2つの基準の低いほう、のような型は短くせず全文を出す
+    if re.search(r"前週の最終取引日", bare):
+        base = f"前週最終取引日の{avg}"
+    elif "30取引日の" in bare and "目に始まる" in bare:
+        base = f"基準期間（30取引日）の{avg}{kind}"
+    elif m:
+        base = f"直前{m.group(1)}{m.group(2)}の{avg}{kind}"
+    elif m1:
+        base = f"直前{m1.group(1)}か月の{avg}の平均"
+    elif re.search(r"直前の金曜日", bare):
+        base = f"直前の金曜日の{avg}"
+    elif kind:
+        return None, None
+    elif re.search(r"(?:直前の?|前)(?:取引日|営業日)", bare):
+        base = f"直前取引日の{avg}"
+    else:
+        m = re.search(r"毎週([月火水木金])曜日の[^。]*?終値", bare)
+        base = f"毎週{m.group(1)}曜日の終値" if m else None
+    pcts = re.findall(price + r"[^。]{0,120}?(\d+(?:\.\d+)?)\s*%", tail)
+    if not pcts and not re.search(r"平均値|終値が、|終値(?:に相当する金額)?に修正|終値と同額", tail):
+        return None, None
+    pct = pcts[-1] if pcts else "100"
+    board = re.search(r"取締役会[^。]{0,30}(?:決議|決定)[^。]*(?:修正|行使価額)|修正[^。]{0,20}取締役会|修正選択|修正の決定", s)
+    m = re.search(r"(\d+)\s*(取引日|営業日|計算対象日)(?:\([^)]*\))?が経過する(?:毎|ごと)", s)
+    m2 = re.search(r"(\d+)\s*(週間|[かヶカ]月)(?:毎|ごと)", s)
+    m3 = re.search(r"毎年((?:\d+月(?:\d+日|末日))(?:(?:及び|、)\d+月(?:\d+日|末日))*)", s)
+    days = re.match(r"(?:(?:行使|転換)価額は、)?((?:20\d\d年\d+月\d+日(?:、|及び)?)+)(?:の各修正日)?(?:において|に、)", s)
+    when = None
+    if m:
+        when = "毎取引日" if m.group(1) == "1" else f"{m.group(1)}{m.group(2)}ごと"
+    elif re.search(r"毎取引日に修正", s):
+        when = "毎取引日"
+    elif m3:
+        when = f"毎年{m3.group(1)}"
+    elif m2:
+        when = f"{m2.group(1)}{'か月' if '月' in m2.group(2) else m2.group(2)}ごと"
+    elif re.search(r"毎週[月火水木金]曜日", s):
+        when = "" if "毎週" in base else "毎週" if base else None
+    elif re.search(r"その後1年毎", s):
+        when = "1年ごと"
+    elif days:
+        ds = re.findall(DATE, days.group(1))
+        first_day = f"{ds[0][0]}年{int(ds[0][1])}月{int(ds[0][2])}日"
+        when = f"{first_day}に1回" if len(ds) == 1 else f"決まった日に計{len(ds)}回（{first_day}～{ds[-1][0]}年{int(ds[-1][1])}月{int(ds[-1][2])}日）"
+    elif re.search(r"行使請求|効力発生日", s):
+        when = "行使のたびに"
+    elif re.search(r"各修正日|修正日の属する週|修正日に、修正日|修正日において", s) and not board and "転換" not in s:
+        when = "行使のたびに" if each_exercise else None
+    if base is None:
+        return None, None
+    # 会社の決議で1回だけ決め直す型（「決議日の直前取引日の終値の90%」）
+    once = board and re.search(r"決議(?:日|が行われた日|を行った日)の直前(?:の)?取引日", s)
+    if once:
+        when, base = None, base.replace("直前取引日", "決議の直前取引日")
+    # 下限価額の但し書き（「修正後の行使価額が下限行使価額を下回る場合」）と混ぜない
+    down = re.search(r"有効な(?:行使|転換)価額を(?:[\d.]+円以上)?下回る場合", s) or re.search(r"下方修正のみ", s)
+    t = ("会社が決議した場合、" if board else "") + (f"{when}{'' if when.endswith('に') else '、'}" if when else "") + f"{base}" + (f"×{pct}％" if pct != "100" else "") + "に修正"
+    return t + ("（下方修正のみ）" if down else ""), when
+
+
+def holders_of(body):
+    """割当予定先の一覧（法人は名称、個人は氏名）。届出書に出てくる順。"""
+    out = []
+    for m in re.finditer(r"割当予定先の概要[\s\S]{0,150}?(名\s*称|氏\s*名)\s*｜\s*([^｜]+?)\s*｜", body):
+        v = re.sub(r"\s+", " ", m.group(2)).strip()
+        if "氏" in m.group(1):
+            v = v if re.search(r"[A-Za-z]", v) else v.replace(" ", "")
+            if re.search(r"代表|執行役|DIRECTOR|取締役社長|取締役会長", v) and not v.startswith("当社"):
+                continue  # 法人の表の「代表者の役職・氏名」
+            v = re.sub(r"(名)(?=当社)", r"\1、", v)
+        if v not in out:
+            out.append(v)
+    return out
+
+
+def split_holders(body, holders, trs):
+    """回号 → 割当先。「割り当てようとする株式の数」の内訳から読み、回号ごとの合計が発行数と合うときだけ採用する。
+    trs は [(回号, 発行数_個, 潜在株式数)]。合わなければ None。"""
+    b = flat(body)
+    m = re.search(r"割り?当てようとする[^。]{0,40}?数(?!量)", b)
+    if not m or len(holders) < 2:
+        return None
+    sec = b[m.end():m.end() + 2600]
+    k = re.search(r"株[券式]等の(?:継続)?保有方針", sec)
+    policy = re.sub(r"\s", "", sec[k.start():]) if k else ""
+    sec = re.sub(r"\s", "", sec[:k.start()] if k else sec)
+    sec = re.sub(r"(第\d+回新株予約権)\(目的となる株式[\d,]+株\)", r"\1", sec)  # 見出しの合計は内訳に数えない
+    alias = []
+    for h in holders:
+        core = re.sub(r"\s*[(（].*$", "", h).strip()
+        short = re.sub(r"株式会社|合同会社|投資事業有限責任組合", "", core).strip()
+        names = {core, core.replace(" ", ""), short, short.replace(" ", "")}
+        w = core.split(" ")[0]
+        if re.fullmatch(r"[A-Z][A-Za-z0-9]{3,}", w) and sum(x.startswith(w) for x in holders) == 1:
+            names.add(w)
+        # 「名前(住所…。以下「呼び名」といい…」。名前のすぐ後のかっこの中だけを見る
+        for x in re.finditer(re.escape(core) + r"\s*(?:\([^()]*\)\s*)?\((?:[^()]{0,200}?[。、])?以下、?「([^」]{2,30})」", b):
+            if not re.search(r"割当予定先|新株予約権|当社|^本", x.group(1)):
+                names.add(x.group(1))
+        if re.fullmatch(r"[^A-Za-z\s・、株式会社]{2,8}", core):
+            names |= {core[:1] + "氏", core[:2] + "氏", core[:3] + "氏"}
+        w = core.split(" ")
+        if len(w) > 2 and re.fullmatch(r"[A-Za-z]+", w[0]):
+            names.add(" ".join(w[:2]))
+        if re.fullmatch(r"[A-Z]+(?: [A-Z]+)+", core):
+            names.add(w[0] + "氏")
+        alias += [(re.sub(r"\s", "", n), h) for n in names if len(n) > 1]
+    # 2人に共通する呼び名は使わない
+    alias = [(n, h) for n, h in set(alias) if len({q for m_, q in alias if m_ == n}) == 1]
+    alias.sort(key=lambda x: (-len(x[0]), x[0]))
+    look = dict(alias)
+    who = "|".join(re.escape(n) for n, _ in alias)
+    nos = [n for n, _, _ in trs]
+    # 書き方1：第11回新株予約権(割当予定先:EVO FUND)
+    got = {}
+    for x in re.finditer(r"第(\d+)回新株予約権\(割当予定先[:：]([^)]*)\)", sec):
+        got.setdefault(int(x.group(1)), []).extend(dict.fromkeys(look[y] for y in re.findall(who, x.group(2))))
+
+    def full(r):
+        """名前の読み落としを防ぐ：割当先の全員が、どれかの回号に出てくるときだけ採用する。
+        （新株式だけの割当先がいる案件は、内訳の新株式の部分に名前があるので、それは除いて数える）"""
+        used = {h for n in nos for h in r.get(n) or []}
+        stock = {look[y] for x in re.finditer(r"本?新?株式[^第]*?(?=2\s*本新株予約権|第\d+回|$)", sec[:900]) for y in re.findall(who, x.group(0))}
+        return {n: [h for h in holders if h in r[n]] for n in nos} if all(r.get(n) for n in nos) and set(holders) <= used | (stock if used else set()) else None
+    if set(got) >= set(nos) and full(got):
+        return full(got)
+    # 書き方4：「SBI証券 1,550,000株(第22回新株予約権及び第23回新株予約権)」、保有方針の見出し「a.三田証券株式会社(本第5回新株予約権)」
+    size = {n: s for n, _, s in trs}
+    rows = {}
+    for x in re.finditer(rf"({who})[:：]?([\d,]+)株\(((?:第\d+回新株予約権(?:及び|、)?)+)\)", sec):
+        ns = [int(v) for v in re.findall(r"\d+", x.group(3))]
+        if all(size.get(n) for n in ns) and sum(size[n] for n in ns) == num(x.group(2)):
+            for n in ns:
+                rows.setdefault(n, []).append(look[x.group(1)])
+    if not rows:
+        for x in re.finditer(rf"({who})\(本?第(\d+)回新株予約権\)", policy):
+            rows.setdefault(int(x.group(2)), []).append(look[x.group(1)])
+    if full(rows):
+        return full(rows)
+    x = re.search(rf"その全てが({who})に割り当て", sec)
+    if x and full({n: [look[x.group(1)]] for n in nos}):
+        return {n: [look[x.group(1)]] for n in nos}
+    # 書き方3：回号ごとに、全員の株数が横に並ぶ表
+    flat3 = {n: re.search(rf"第{n}回新株予約権((?:[\d,]+\s*株){{{len(holders)}}})", sec) for n in nos}
+    if all(flat3.values()) and all(sum(num(v) for v in re.findall(r"[\d,]+", flat3[n].group(1))) == s for n, _, s in trs):
+        return {n: list(holders) for n in nos}
+    # 書き方2：割当先・回号・数量が並ぶ。数量ごとに、直前（または直後のかっこ）の回号と直前の割当先を組にする
+    def tally(after):
+        tot, rows, h, n = {}, {}, None, None
+        for x in re.finditer(rf"(?P<w>{who})|第(?P<n>\d+)回|(?P<q>[\d,]+)\s*(?P<u>個|株)(?P<p>\(第(?P<a>\d+)回[^)]*\))?", sec):
+            if x.group("w"):
+                h = look[x.group("w")]
+            elif x.group("n"):
+                n = int(x.group("n"))
+            else:
+                k = int(x.group("a")) if after and x.group("a") else None if after else n
+                if h and k in nos:
+                    q = num(x.group("q"))
+                    tot[(k, x.group("u"))] = tot.get((k, x.group("u")), 0) + (q or 0)
+                    if h not in rows.setdefault(k, []):
+                        rows[k].append(h)
+        good = all((a and tot.get((k, "個")) == a) or (s and tot.get((k, "株")) == s) or (not a and any(q[0] == k for q in tot)) for k, a, s in trs)
+        return full(rows) if good else None
+    return tally(False) or tally(True)
+
+
 def parse_deal(text):
     t = norm(text)
     i = t.find("第一部")
@@ -673,9 +856,8 @@ def parse_deal(text):
         if m:
             break
     d["決議日"] = ymd(m) if m else None
-    names = [re.sub(r"\s+", " ", m.group(1)).strip()
-             for m in re.finditer(r"割当予定先の概要[\s\S]{0,150}?名称\s*｜\s*([^｜]+?)\s*｜", body)]
-    d["割当予定先"] = "、".join(dict.fromkeys(names)) or None
+    names = holders_of(body)
+    d["割当予定先"] = "、".join(names) or None
 
     # 手取金：払込金額の総額・発行諸費用の概算額・差引手取概算額（見出しの3セルの後に数字が3つ）
     d["払込金額の総額"] = d["発行諸費用の概算額"] = d["差引手取概算額"] = None
@@ -740,7 +922,7 @@ def parse_deal(text):
         # 「貸株契約を締結予定です」「貸株を（条件）行う予定です」「株式貸借契約を締結する予定です」→ 有。
         fb = flat(body)
         lend = [x + "。" for x in fb.split("。") if re.search(r"(?:貸株|株[券式]貸借|借株)", x)
-                and re.search(r"締結(?:する)?予定です|締結予定であり|行う予定です|貸株契約の条件に基づき", x) and "空売りを目的として" not in x]
+                and re.search(r"締結(?:する)?予定です|締結(?:する)?予定であり|行う予定です|貸株契約の条件に基づき", x) and "空売りを目的として" not in x]
         head = re.search(r"株券の貸借に関する事項[^。]{0,90}?取決めの内容\s*(?:該当事項はございません|該当事項は?(?:なし|ありません)|該当なし|なし)", fb)
         none = re.search(r"株券(?:の)?貸借に関する契約を締結しておらず、またその予定もありません", fb)
         if lend:
@@ -763,7 +945,23 @@ def parse_deal(text):
             raws.append({"条項": "コール", "回号": [no], "文": raw})
         x["条項"] = c
         x["プット"], x["停止指定"] = c["プット"]["有無"], c["停止指定"]["有無"]
+        full = x.get("修正条項の文")
+        if x["修正条項付"] and full:
+            x["修正条項の要約"], _ = reset_short(full, bool(re.search(r"行使(?:の際|請求)|都度", x.get("修正頻度") or "")))
+            if x["修正条項の要約"]:
+                same = next((r for r in raws if r["条項"] == "行使価額修正条項" and r["文"] == full), None)
+                if same:
+                    same["回号"].append(no)
+                else:
+                    raws.append({"条項": "行使価額修正条項", "回号": [no], "文": full})
+        if x["種類"] == "新株予約権" and not x.get("1個当たり株数") and x.get("発行数_個") and x.get("潜在株式数") \
+                and x["潜在株式数"] % x["発行数_個"] == 0:
+            x["1個当たり株数"] = x["潜在株式数"] // x["発行数_個"]
     d["条項の原文"] = raws
+    if len(d["回号"]) > 1:
+        by = split_holders(body, names, [(x["回号"], x.get("発行数_個"), x.get("潜在株式数")) for x in d["回号"]])
+        for x in d["回号"]:
+            x["割当先"] = "、".join(by[x["回号"]]) if by else None
     # 発行概要・会社概要の表のための項目
     init = next((x["当初行使価額"] for x in d["回号"] if x["修正条項付"] and x["当初行使価額"]),
                 next((x["当初行使価額"] for x in d["回号"] if x["当初行使価額"]), None))

@@ -13,6 +13,7 @@ ms.py — MSワラント（行使価額修正条項付新株予約権・MSCB）�
 （夕方に出た書類が翌日の一覧に入ることがあるため）。
 数字はAIに読ませない。拾えなかった項目は空欄で、元の書類へのリンクで確かめる。
 """
+import csv
 import datetime
 import json
 import os
@@ -33,7 +34,7 @@ MS_LIMIT = int(os.environ.get("MS_LIMIT", "150") or 150)
 TYPES = ("030", "040")
 # 読み取り（ms_parse）の版。読み方を直したら変える。版が違うMSワラントの書類は取り直して読み直す
 # （MSワラントの書類だけなので数は少ない）。
-PARSE_VERSION = "2026-10-31d 決議日の書き方を追加、MSCBの転換価額、行使期間の始まりが割当日の型"
+PARSE_VERSION = "2026-12-25a 発行概要の表の項目（発行日・基準株価・修正条項の文・議決権総数・本店）、当初行使価額の書き方を追加"
 MARK = re.compile(r"行使価額修正条項付|転換価額の修正")
 
 
@@ -106,6 +107,152 @@ def read_doc(x):
     return {"meta": meta, "版": PARSE_VERSION, **deal}
 
 
+# 案件に載せる項目（届出書全体）。後ろの行は発行概要・会社概要の表のためのもの。
+DEAL_KEYS = ("ASR", "決議日", "割当予定先", "払込金額の総額", "発行諸費用の概算額",
+             "差引手取概算額", "発行諸費用率", "発行諸費用の内訳", "資金使途", "使途の単位",
+             "希薄化率", "貸株", "貸株の内容", "複数回号")
+INFO_KEYS = ("基準株価", "発行済株式総数", "議決権総数", "本店", "市場_届出書")
+
+BIZ = re.compile(r"主たる事業|主な事業|主要な事業|主たる業務|事業を営|事業を行|事業を展開|小売業|製造|販売|開発|提供|運営|サービス|創薬")
+BIZ_SKIP = re.compile(r"構成され|構成して|により構成|連結子会社[0-9]+社|事業年度|連結会計年度|以下に示す区分|セグメントの?区分|単一セグメント|"
+                      r"位置付け|のとおりで|系統図|ご参照|省略して|特徴|撤退|目利き")
+
+
+def business_line(text):
+    """事業内容：有報「事業の内容」から、何をしている会社かを述べた文をそのまま1〜2文（要約はしない）。"""
+    t = ms_parse.norm(text)
+    t = re.sub(r"^\s*3\s*【事業の内容】", "", t.strip())
+    t = re.sub(r"[(（](?:以下|注|※)[^()（）]*[)）]|[(（]※\d*[)）]|※\d+", "", re.sub(r"\s*\n\s*", " ", t))
+    sents = [re.sub(r"^\s*(?:[(（]\d+[)）]|\d+[.)、])?\s*(?:事業の(?:概要|内容)|概要|事業について)?\s*", "", x) + "。"
+             for x in re.split(r"。", t[:4000]) if x.strip()]
+    # 見出しの語が文の頭に残ったもの（「美容ICT事業 美容ICT事業では、…」）は、くり返しを外す
+    sents = [re.sub(r"^(\S{2,20})\s+(?=\1)", "", x) for x in sents]
+    # 「当社グループは、当社及び連結子会社3社により構成されており、通販事業…を営んでおります」は後ろ半分を使う
+    sents = [re.sub(r"^(当社グループ|当社|当企業集団)は、[^。]*?(?:構成され|構成し|からな)[^、。]*、(?=[^。]*(?:営|行|展開|事業と))", r"\1は、", x) for x in sents]
+    good = [x for x in sents if BIZ.search(x) and not BIZ_SKIP.search(x) and 15 <= len(x) <= 300]
+
+    def score(n, x):
+        """当社を主語にして、前のほうで、何の事業かを言い切っている文ほど高い。"""
+        if not re.match(r"(?:当社|当グループ|当企業集団|株式会社)", x) or re.match(r"当社[^は、]{0,12}(?:では|が)", x):
+            return 0
+        main = bool(re.search(r"主たる|主な(?:事業|業務)|主要な?事業|主力|を営|事業を展開|事業を行|ベンチャー|創薬企業|専門", x))
+        does = bool(re.search(r"(?:行って|展開して|取り組んで|手がけて|手掛けて|提供して|販売して|運営して|営んで)(?:おり|い)|(?:企業|会社|カンパニー)です", x))
+        return 2 + main * 2 + does + (3 if n < 4 else 1 if n < 9 else 0)
+    best = max(((score(n, x), -n) for n, x in enumerate(sents) if x in good), default=(0, 0))
+    if best[0] < 4:
+        return None
+    k = -best[1]
+    out = sents[k]
+    if len(out) < 90 and k + 1 < len(sents) and score(k + 1, sents[k + 1]) and sents[k + 1] in good and len(out) + len(sents[k + 1]) <= 230:
+        out += sents[k + 1]
+    return out.strip()
+
+
+def business_names(text):
+    """文を選べず、セグメントも無いときの最後の手段：事業の内容にくり返し出てくる「○○事業」の名前。"""
+    t = ms_parse.norm(text)[:6000]
+    names = re.findall(r"(?<![一-龥ァ-ヶーA-Za-z0-9&・])((?:[ァ-ヶー]+|[一-龥]+|[A-Za-z0-9&]+|・){1,6}事業)(?![者年所部等会体化法])", t)
+    names = [x for x in names if 4 <= len(x) <= 18 and not re.search(r"^(?:当該|各|主|同|本|他|全|新規|報告|既存|関連)|連結|当社|主要|単一", x)]
+    keep = [x for x in dict.fromkeys(names) if names.count(x) >= 2][:5]
+    return "、".join(keep) if len(keep) >= 2 or (keep and len(keep[0]) >= 6) else None
+
+
+def year_month(s):
+    """沿革の日付を「2018年10月」にそろえる。昭和・平成は西暦に直す。"""
+    if not s or re.search(r"[〜～~]", s):
+        return None
+    s = ms_parse.norm(s)
+    m = re.search(r"(昭和|平成|大正|明治)\s*(\d+|元)年", s)
+    if m:
+        y = {"明治": 1867, "大正": 1911, "昭和": 1925, "平成": 1988}[m.group(1)] + (1 if m.group(2) == "元" else int(m.group(2)))
+        s = s.replace(m.group(0), f"{y}年")
+    m = re.search(r"(\d{4})年\s*(\d{1,2}月)?", s)
+    return f"{m.group(1)}年{m.group(2) or ''}" if m else None
+
+
+def ym_key(s):
+    m = re.match(r"(\d{4})年(?:(\d+)月)?", s or "")
+    return (int(m.group(1)), int(m.group(2) or 0)) if m else (0, 0)
+
+
+def company_info(codes):
+    """会社概要の材料。設立・上場日は有報の沿革、事業内容は有報の事業の内容、市場・業種はJPXの一覧から。"""
+    info = {c: {} for c in codes}
+    jpx = {}
+    if os.path.exists(os.path.join(DATA, "jpx.json")):
+        with open(os.path.join(DATA, "jpx.json"), encoding="utf-8") as f:
+            jpx = json.load(f)
+    csv.field_size_limit(10 ** 8)
+    path = os.path.join(DATA, "business.csv")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            for r in csv.reader(f):
+                if r and r[0] in info and len(r) > 3:
+                    info[r[0]]["事業内容"] = business_line(r[3])
+                    info[r[0]]["事業名"] = business_names(r[3])
+    # 事業の内容から文を選べなかったときは、有報のセグメント名を並べる
+    path = os.path.join(DATA, "segments.csv")
+    if os.path.exists(path):
+        segs = {}
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            for r in csv.reader(f):
+                if r and r[0] in info and len(r) > 3 and re.search(r"事業|業$|サービス", r[3]) and not re.search(r"計|調整", r[3]):
+                    segs.setdefault(r[0], []).append(r[3].strip())
+        for c, names in segs.items():
+            if not info[c].get("事業内容"):
+                info[c]["事業内容"] = "、".join(dict.fromkeys(names))
+    for x in info.values():
+        x["事業内容"] = x.get("事業内容") or x.get("事業名")
+    # 届出書から株数を読めなかったときの代わり（直近の有報）
+    path = os.path.join(DATA, "timeseries.csv")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            for r in csv.reader(f):
+                if r and r[0] in info and len(r) > 6 and r[5] in ("議決権の個数", "発行済株式数"):
+                    old = info[r[0]].get("有報_" + r[5])
+                    if not old or r[4] >= old[0]:
+                        info[r[0]]["有報_" + r[5]] = (r[4], ms_parse.num(r[6]))
+    for c, x in info.items():
+        x["市場"] = (jpx.get(c) or {}).get("市場")
+        x["業種"] = (jpx.get(c) or {}).get("業種")
+        path = os.path.join(DATA, "history", f"{c}.json")
+        rows = []
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                rows = [r for r in json.load(f) if len(r) > 1]
+        # 「株式会社○○（現連結子会社）が株式移転により当社を設立」を子会社の話と取り違えないよう、括弧の中は見ない
+        rows = [(re.sub(r"\s+", "", r[0]), re.sub(r"[(（][^()（）]*[)）]", "", r[1])) for r in rows]
+        sub = re.compile(r"子会社|関連会社|合弁")
+        born = re.compile(r"設立|創業|創立")
+        x["設立"] = next((d for d, t in rows if born.search(t) and not sub.search(t)),
+                       next((d for d, t in rows if born.search(t)), None))
+        # 期間でまとめられた行（2010年10月〜2026年5月）や市場変更の行しか無いときは、上場日が分からないので空欄にする
+        hit = next(((d, t) for d, t in rows if re.search(r"上場|店頭(?:登録|公開|売買)|株式(?:を|の)?(?:店頭)?公開", t)
+                    and not re.search(r"廃止|子会社|目指|準備|上場会社|上場企業", t)), None)
+        x["上場日"] = year_month(hit[0]) if hit and not re.search(r"市場変更|指定替え|移行|区分の見直し", hit[1]) else None
+        x["設立"] = year_month(x["設立"])
+        # 上場より後の設立は、子会社や持株会社の設立を拾っている。沿革の最初の設立の行を見直す
+        if x["上場日"] and ym_key(x["設立"]) > ym_key(x["上場日"]):
+            x["設立"] = next((year_month(d) for d, t in rows if born.search(t)
+                            and year_month(d) and ym_key(year_month(d)) <= ym_key(x["上場日"])), None)
+    return info
+
+
+def with_info(deals):
+    """案件に、発行概要・会社概要の表で使う項目を足す。"""
+    info = company_info({d["コード"] for d in deals})
+    for d in deals:
+        x = info.get(d["コード"], {})
+        d["会社"] = {k: x.get(k) for k in ("市場", "業種", "設立", "上場日", "事業内容")}
+        d["会社"]["市場"] = d["会社"]["市場"] or d.pop("市場_届出書", None)
+        d["会社"]["本店"] = d.pop("本店", None)
+        d.pop("市場_届出書", None)
+        for key, ts in (("発行済株式総数", "発行済株式数"), ("議決権総数", "議決権の個数")):
+            if not d.get(key) and x.get("有報_" + ts):
+                d[key], d[key + "_有報"] = x["有報_" + ts][1], True
+    return deals
+
+
 def build(st):
     """書類ごとの記録を案件にまとめる。訂正届出書は元の届出書（parentDocID）にひも付け、
     回号の数字が読めていれば訂正後の値を使う（条件決定日の後に数字が確定する型があるため）。"""
@@ -131,9 +278,9 @@ def build(st):
             "docID": k, "訂正": [v["meta"]["docID"] for v in fx],
             "提出日": (o["meta"]["submitDateTime"] or "")[:10], "コード": sec,
             "会社名": o["meta"]["filerName"],
-            **{key: cur.get(key) for key in ("ASR", "決議日", "割当予定先", "払込金額の総額", "発行諸費用の概算額",
-                                            "差引手取概算額", "発行諸費用率", "発行諸費用の内訳", "資金使途", "使途の単位",
-                                            "希薄化率", "貸株", "貸株の内容", "複数回号")},
+            **{key: cur.get(key) for key in DEAL_KEYS},
+            # 訂正届出書は訂正箇所だけのことがあるので、無ければ元の届出書の値を使う
+            **{key: cur.get(key) or o.get(key) for key in INFO_KEYS},
             "回号": cur.get("回号", []),
         })
     # 訂正届出書だけがあり、元の届出書を読めていないもの（期間の外など）も載せる
@@ -146,12 +293,11 @@ def build(st):
             "docID": v["meta"]["docID"], "訂正": [], "訂正のみ": True,
             "提出日": (v["meta"]["submitDateTime"] or "")[:10], "コード": (v["meta"]["secCode"] or "")[:4],
             "会社名": v["meta"]["filerName"],
-            **{key: v.get(key) for key in ("ASR", "決議日", "割当予定先", "払込金額の総額", "発行諸費用の概算額",
-                                            "差引手取概算額", "発行諸費用率", "発行諸費用の内訳", "資金使途", "使途の単位",
-                                            "希薄化率", "貸株", "貸株の内容", "複数回号")},
+            **{key: v.get(key) for key in DEAL_KEYS + INFO_KEYS},
             "回号": v.get("回号", []),
         })
     deals.sort(key=lambda d: (d["決議日"] or d["提出日"] or ""), reverse=True)
+    with_info(deals)
     gen = time.strftime("%Y-%m-%dT%H:%M:%S+09:00", time.gmtime(time.time() + 9 * 3600))
     with open(OUT, "w", encoding="utf-8") as f:
         json.dump({"generated": gen, "deals": deals}, f, ensure_ascii=False, separators=(",", ":"))

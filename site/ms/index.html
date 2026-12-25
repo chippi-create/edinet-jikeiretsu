@@ -39,11 +39,21 @@ tr.open td{background:#EEF4FB}
 .detail td{background:#fff; text-align:left; white-space:normal; padding:12px 14px}
 .dgrid{display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:14px 28px;
   position:sticky; left:14px; width:min(calc(100vw - 64px), 1340px)}
-.dgrid h4{margin:0 0 6px; font-size:13px}
+.dgrid h4,.sheets h4{margin:0 0 6px; font-size:13px}
 .kv{width:100%; min-width:0; font-size:12px}
 .kv th,.kv td{position:static; background:none; text-align:left; white-space:normal; padding:4px 6px; font-weight:normal}
 .kv th{color:var(--mute); width:11em}
 .src{color:var(--accent)}
+.sheets{position:sticky; left:14px; width:min(calc(100vw - 64px), 1340px); margin-bottom:18px}
+.sheetbar{display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:10px}
+.sheetbar .btn{padding:7px 12px; font-size:13px}
+.sheetbar .btn.lite{background:#fff; color:var(--accent)}
+.sheetbar .msg{font-size:12px; color:var(--mute)}
+.sheetscroll{overflow-x:auto}
+.sheet{border-collapse:collapse; min-width:0; width:auto; margin-bottom:14px; font-size:12px}
+.sheet td{border:1px solid #C5CEDA; padding:5px 8px; text-align:left; vertical-align:middle; white-space:pre-wrap; max-width:46em; min-width:9em}
+.detail .sheet td.k{background:var(--paper); width:13em; min-width:11em}
+.detail .sheet td.t{background:#E6EEF8; text-align:center; font-weight:600}
 .note{margin:16px 0 28px; padding:10px 12px; font-size:12px; line-height:1.8; color:var(--mute); background:var(--paper); border:1px solid var(--rule); border-radius:8px}
 .empty{padding:28px 0; color:var(--mute)}
 </style>
@@ -65,7 +75,9 @@ tr.open td{background:#EEF4FB}
   <div class="tablewrap"><table id="tbl"></table></div>
   <div class="note">
     数字は届出書の決まった言い回しから機械的に拾っています（AIには読ませていません）。拾えなかった項目は「—」です。
-    行をクリックすると、資金使途（支出予定時期）・発行諸費用の内訳・貸株の内容と、元の届出書へのリンクが出ます。必ず元の書類で確かめてください。<br>
+    行をクリックすると、発行概要・会社概要の表（Excelに貼れます）と、発行諸費用の内訳・貸株の内容、元の届出書へのリンクが出ます。必ず元の書類で確かめてください。<br>
+    表の基準株価は、届出書にある発行決議日の直前取引日の終値（または算定の基準日の株価）です。株価・時価総額（発行決議日時点）もこの株価で計算しています（時価総額＝株価×届出書の発行済株式総数）。
+    表の希薄化率＝発行予定株数÷議決権株式数（議決権総数×100株）、調達予定額＝当初行使価額×発行予定株数。設立・上場日・事業内容は直近の有価証券報告書、市場・業種は現在の区分です。<br>
     条件決定日がある案件は、行使価額などが後日の訂正届出書で確定します。訂正届出書の数字が読めた場合はそちらを使い、読めなかった場合は届出書の数字のままです。<br>
     評価額＝発行価格（新株予約権1個の払込金額）を1株当たりにした額。発行諸費用率＝発行諸費用の概算額÷払込金額の総額。希薄化率は届出書の記載（議決権ベースを優先）。<br>
     出典：EDINET（金融庁）の有価証券届出書・訂正有価証券届出書。このページは提出書類を加工して作成したもので、金融庁が作成したものではありません。
@@ -125,10 +137,140 @@ function filtered() {
     && (!q || `${d.コード} ${d.会社名} ${d.割当予定先 || ""}`.toLowerCase().includes(q)));
 }
 
+// ---- 発行概要・会社概要の表（クリックで出る。Excelに貼ると結合も残る） ----
+const has = (v) => v !== null && v !== undefined && v !== "";
+const jdate = (s) => { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s || ""); return m ? `${m[1]}年${+m[2]}月${+m[3]}日` : (s || ""); };
+const n1 = (v) => String(Math.round(v * 10) / 10);
+const isCB = (t) => t.種類 === "新株予約権付社債";
+const tname = (t) => `第${t.回号}回${isCB(t) ? "新株予約権付社債" : "新株予約権"}`;
+
+// 割合：届出書に書いてある％で端数処理の範囲（1円未満）に収まるならその％、違えば割り算の結果
+function ratio(value, base, stated) {
+  if (!has(value) || !base) return null;
+  if (has(stated) && Math.abs(base * stated / 100 - value) < 1) return String(stated);
+  return n1(value / base * 100);
+}
+
+// 発行予定株数。社債は総額÷当初転換価額（単元未満は切り捨て）
+function sharesOf(t) {
+  if (has(t.潜在株式数)) return { n: t.潜在株式数 };
+  if (isCB(t) && t.払込金額_新株予約権 && t.当初行使価額) return { n: Math.floor(t.払込金額_新株予約権 / t.当初行使価額 / 100) * 100, calc: true };
+  return { n: null };
+}
+
+function issueRows(d) {
+  const ts = d.回号 || [], base = d.基準株価 || null;
+  const each = (label, f) => [label, ts.map((t) => { const v = f(t); return has(v) ? String(v) : "—"; })];
+  const all = (label, v) => [label, ts.map(() => has(v) ? String(v) : "—")];
+  const rows = [];
+  if (ts.length > 1) rows.push(["回号", ts.map(tname)]);
+  rows.push(all("発行決議日", jdate(d.決議日)));
+  rows.push(each("発行日", (t) => jdate(t.発行日)));
+  rows.push(each("権利行使期間", (t) => t.行使終了日 ? `${jdate(t.行使開始日)}～${jdate(t.行使終了日)}` : ""));
+  rows.push(all("基準株価", base ? `${yen(base.値)}円${base.日 ? `（${jdate(base.日)}終値）` : ""}` : ""));
+  rows.push(all("割当予定先", d.割当予定先));
+  rows.push(each("調達予定額", (t) => { const s = sharesOf(t).n; return s && t.当初行使価額 ? `${yen(Math.round(s * t.当初行使価額))}円` : ""; }));
+  rows.push(each("発行価額", (t) => !has(t.払込金額_新株予約権) ? "" : `${yen(t.払込金額_新株予約権)}円`
+    + (!isCB(t) && has(t.評価額_1個当たり) ? `（予約権1個当たり${yen(t.評価額_1個当たり)}円）` : "")));
+  rows.push(each("発行予定株数", (t) => { const s = sharesOf(t); return s.n ? `${yen(s.n)}株${s.calc ? "（総額÷当初転換価額）" : ""}` : ""; }));
+  rows.push(each("希薄化率", (t) => { const s = sharesOf(t).n; return s && d.議決権総数 ? `${(s / (d.議決権総数 * 100) * 100).toFixed(2)}%` : ""; }));
+  rows.push(each("当初行使価額", (t) => { if (!has(t.当初行使価額)) return "";
+    const r = base ? ratio(t.当初行使価額, base.値, t["修正_基準価格の何%"]) : null;
+    return `${yen(t.当初行使価額)}円${r ? `（基準株価×${r}％）` : ""}`; }));
+  rows.push(each("下限行使価額", (t) => { if (!has(t.下限行使価額)) return t.修正条項付 ? "" : "なし";
+    const same = base && base.値 === t.当初行使価額;
+    const r = ratio(t.下限行使価額, t.当初行使価額, same ? t["下限_基準価格の何%"] : null);
+    return `${yen(t.下限行使価額)}円${r ? `（当初行使価額×${r}％）` : ""}`; }));
+  rows.push(each("行使価額修正条項", (t) => t.修正条項の文));
+  rows.push(all("借株の有無", d.貸株));
+  const uses = d.資金使途 || [], priced = uses.filter((u) => has(u.金額));
+  const unit = d.使途の単位 || "";
+  rows.push(all("資金使途", (priced.length ? priced : uses).map((u) => {
+    const a = has(u.金額) ? `${u.金額}${/[円]$/.test(u.金額) ? "" : unit}` : "";
+    return `${u.使途}${a ? `　${a}` : ""}`; }).join("\n")));
+  return rows;
+}
+
+function companyRows(d) {
+  const c = d.会社 || {}, n = Math.max((d.回号 || []).length, 1), p = d.基準株価 ? d.基準株価.値 : null;
+  const day = d.基準株価 && d.基準株価.日 ? `（${jdate(d.基準株価.日)}終値）` : "";
+  const cap = p && d.発行済株式総数 ? Math.round(p * d.発行済株式総数 / 1e6) : null;
+  return [
+    ["発行会社名", d.会社名], ["本社所在地", c.本店], ["上場市場", c.市場], ["証券コード", d.コード], ["業種", c.業種],
+    ["設立", c.設立], ["上場日", c.上場日], ["株価（発行決議日時点）", p ? `${yen(p)}円${day}` : ""],
+    ["時価総額（発行決議日時点）", cap ? `${yen(cap)}百万円` : ""], ["事業内容", c.事業内容],
+  ].map(([k, v]) => [k, Array(n).fill(has(v) ? String(v) : "—")]);
+}
+
+// 行 → セル。隣どうしで中身が同じ回号は1つに結合する
+function cellsOf(rows, title) {
+  const n = rows[0][1].length;
+  const out = title ? [[{ v: title, span: n + 1, c: "t" }]] : [];
+  for (const [k, vs] of rows) {
+    const line = [{ v: k, span: 1, c: "k" }];
+    vs.forEach((v, i) => { if (i && v === vs[i - 1]) line[line.length - 1].span++; else line.push({ v, span: 1, c: "" }); });
+    out.push(line);
+  }
+  return out;
+}
+
+function sheetsOf(d) {
+  const ts = d.回号 || [];
+  if (!ts.length) return null;
+  const title = ts.length === 1 ? tname(ts[0]) : ts.every((t) => !isCB(t)) ? `第${ts.map((t) => t.回号).join("回・第")}回新株予約権` : ts.map(tname).join("・");
+  return { issue: cellsOf(issueRows(d), title), company: cellsOf(companyRows(d)) };
+}
+
+const sheetHTML = (lines) => `<table class="sheet">${lines.map((l) => `<tr>${l.map((c) => `<td class="${c.c}"${c.span > 1 ? ` colspan="${c.span}"` : ""}>${esc(c.v)}</td>`).join("")}</tr>`).join("")}</table>`;
+
+// Excel用のHTML。セル内の改行は同じセルに残し、数字や日付に勝手に直されないよう文字列にする
+function excelHTML(blocks) {
+  const width = Math.max(...blocks.flat().map((l) => l.reduce((a, c) => a + c.span, 0)));
+  const td = (c) => `<td${c.span > 1 ? ` colspan="${c.span}"` : ""} style="border:.5pt solid #808080;vertical-align:middle;white-space:normal;mso-number-format:'\\@';`
+    + `${c.c === "t" ? "text-align:center;font-weight:bold;background:#DCE6F1;" : c.c === "k" ? "background:#F2F2F2;" : "text-align:left;"}">`
+    + `${esc(c.v).replace(/\n/g, `<br style="mso-data-placement:same-cell">`)}</td>`;
+  const body = blocks.map((b) => b.map((l) => `<tr>${l.map(td).join("")}</tr>`).join("")).join(`<tr><td colspan="${width}"></td></tr>`);
+  return `<html><head><meta charset="utf-8"></head><body><table style="border-collapse:collapse"><col width="190">${`<col width="420">`.repeat(width - 1)}${body}</table></body></html>`;
+}
+// 結合を受け取れない貼り付け先のための文字だけの形（結合した分は空のセル）
+function plainText(blocks) {
+  const q = (v) => /[\n\t"]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+  return blocks.map((b) => b.map((l) => l.flatMap((c) => [q(c.v), ...Array(c.span - 1).fill("")]).join("\t")).join("\r\n")).join("\r\n\r\n");
+}
+
+async function copySheets(id, which, msg) {
+  const s = sheetsOf(deals.find((x) => x.docID === id));
+  const blocks = which === "issue" ? [s.issue] : which === "company" ? [s.company] : [s.issue, s.company];
+  const html = excelHTML(blocks), text = plainText(blocks);
+  let ok = false;
+  try {
+    await navigator.clipboard.write([new ClipboardItem({ "text/html": new Blob([html], { type: "text/html" }), "text/plain": new Blob([text], { type: "text/plain" }) })]);
+    ok = true;
+  } catch {
+    // 古いブラウザなど。copyイベントに直接書き込む
+    const h = (e) => { e.preventDefault(); e.clipboardData.setData("text/html", html); e.clipboardData.setData("text/plain", text); ok = true; };
+    document.addEventListener("copy", h, { once: true });
+    document.execCommand("copy");
+    document.removeEventListener("copy", h);
+  }
+  msg.textContent = ok ? "コピーしました。Excelのセルを1つ選んで貼り付けてください。" : "コピーできませんでした。表を選んでコピーしてください。";
+}
+
+function sheetsBlock(d) {
+  const s = sheetsOf(d);
+  if (!s) return "";
+  return `<div class="sheets" data-doc="${esc(d.docID)}"><div class="sheetbar">
+      <button class="btn" data-copy="both">発行概要と会社概要をコピー（Excel用）</button>
+      <button class="btn lite" data-copy="issue">発行概要だけ</button>
+      <button class="btn lite" data-copy="company">会社概要だけ</button><span class="msg" aria-live="polite"></span></div>
+    <h4>発行概要</h4><div class="sheetscroll">${sheetHTML(s.issue)}</div>
+    <h4>会社概要</h4><div class="sheetscroll">${sheetHTML(s.company)}</div></div>`;
+}
+
 function detail(d) {
   const kv = (rows) => `<table class="kv">${rows.map(([k, v]) => `<tr><th>${esc(k)}</th><td>${v}</td></tr>`).join("")}</table>`;
   const uses = (d.資金使途 || []).map((u) => `<tr><td>${esc(u.使途)}</td><td>${esc(u.金額 ?? "—")}</td><td>${esc(u.支出予定時期)}</td></tr>`).join("");
-  return `<div class="dgrid">
+  return `${sheetsBlock(d)}<div class="dgrid">
     <div><h4>資金使途（支出予定時期）</h4>${uses ? `<table class="kv"><tr><th>使途</th><th>金額${d.使途の単位 ? `（${esc(d.使途の単位)}）` : ""}</th><th>支出予定時期</th></tr>${uses}</table>` : "—"}</div>
     <div><h4>発行諸費用・貸株</h4>${kv([
       ["発行諸費用の概算額", `${yen(d.発行諸費用の概算額)}円`],
@@ -162,6 +304,9 @@ function render() {
   }
   $("tbl").innerHTML = head + (body || "");
   $("count").textContent = list.length ? `${list.length}件` : "該当する案件はありません";
+  for (const b of $("tbl").querySelectorAll("[data-copy]")) {
+    b.onclick = () => copySheets(b.closest(".sheets").dataset.doc, b.dataset.copy, b.parentElement.querySelector(".msg"));
+  }
   for (const tr of $("tbl").querySelectorAll("tr.deal")) {
     tr.onclick = () => { openId = openId === tr.dataset.id ? null : tr.dataset.id; render(); };
   }

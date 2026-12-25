@@ -104,6 +104,9 @@ def parse_tranche(no, kind, s):
     if r["潜在株式数"] is None and r["発行数_個"] and r["1個当たり株数"]:
         r["潜在株式数"] = r["発行数_個"] * r["1個当たり株数"]
     r["払込金額_新株予約権"] = num(first(r"発行価額の総額\s*｜\s*([\d,]+)\s*円", s))
+    if r["払込金額_新株予約権"] is None and kind == "新株予約権付社債":
+        r["払込金額_新株予約権"] = num(first(r"発行価額の総額\s*(?:[(（]円[)）])?\s*｜[\s｜]*金?\s*([\d,]+)\s*円?", s))
+    r["発行日"] = issue_date(s)
     price = cell_after("発行価格", s) or ""
     r["評価額_1株当たり"] = num(first(r"1\s*株(?:当たり|につき)\s*([\d,]+(?:\.\d+)?)\s*円", price))
     r["評価額_1個当たり"] = num(first(r"^(?:新株予約権\s*1\s*個につき)?\s*([\d,]+(?:\.\d+)?)\s*円", price))
@@ -116,6 +119,12 @@ def parse_tranche(no, kind, s):
         r"当初(?:行使|転換)価額(?:は|である)、?\s*(?:1株(?:当たり|につき))?\s*金?\s*([\d,]+(?:\.\d+)?)\s*円",
         r"「(?:行使|転換)価額」と(?:いう|いいます)。?[)）]?は、?\s*金?\s*([\d,]+(?:\.\d+)?)\s*円とする[(（][^)）]{0,30}「当初(?:行使|転換)価額」",
         r"(?<!下限)(?:行使|転換)価額は、?\s*当初\s*、?\s*金?\s*([\d,]+(?:\.\d+)?)\s*円"], s))
+    if r["当初行使価額"] is None:
+        # 「(以下「行使価額」という。)は、866円とする」「371(当該行使価額を…」「出資される財産の価額は、当初101円とする」
+        r["当初行使価額"] = num(earliest([
+            r"「(?:行使|転換)価額」と(?:いう|いいます)。?[)）]?は、?\s*(?:当初)?\s*、?\s*金?\s*([\d,]+(?:\.\d+)?)\s*(?:円|[(（]当該)",
+            r"「(?:行使|転換)価額」と(?:いう|いいます)。?[)）]は、?\s*当初\s*、?\s*金?\s*([\d,]+(?:\.\d+)?)\s*円",
+            r"1株(?:あたり|当たり)の出資される財産の価額は、?\s*(?:当初)?\s*、?\s*金?\s*([\d,]+(?:\.\d+)?)\s*円"], s))
 
     # 行使価額の修正：修正の基準（何％か）・頻度・端数
     mod = ""
@@ -185,8 +194,132 @@ def parse_tranche(no, kind, s):
     # プット（割当予定先・新株予約権者から会社に取得を求められる）
     r["プット"] = "有" if re.search(
         r"(?:割当予定先|新株予約権者|本新株予約権者|割当先)(?:は|が)[^。]{0,160}?(?:取得を請求|取得することを請求|取得するよう請求|買取り?を請求|買い取ることを請求)", s) else "無"
+    r["修正条項の文"] = reset_text(s) if r["修正条項付"] else "なし（固定）"
+    if r["評価額_1個当たり"] is None and kind == "新株予約権" and r["払込金額_新株予約権"] and r["発行数_個"]:
+        r["評価額_1個当たり"] = round(r["払込金額_新株予約権"] / r["発行数_個"], 2)
     r["停止指定"] = "有" if re.search(r"停止指定|行使停止", s) else "無"
     return r
+
+
+
+# ---- 発行概要・会社概要のための項目（一覧の行をクリックしたときの表） ------------------
+
+def flat(s):
+    """改行とセルの区切りを取り、1つづきの文にする。"""
+    return re.sub(r"\s*[｜\n]+\s*", "", s or "").strip()
+
+
+def strip_notes(s):
+    """「(以下「…」という。)」「(同日に終値がない場合…)」のような断り書きの括弧だけを外す。短い補足は残す。"""
+    note = re.compile(r"以下|定義|終値がない|終値のない|含む|但し|ただし|調整|別記|記載")
+    for _ in range(6):
+        t = re.sub(r"[(（]([^()（）]*)[)）]", lambda m: "" if note.search(m.group(1)) or len(m.group(1)) > 40
+                   else f"〔{m.group(1)}〕", s)
+        if t == s:
+            break
+        s = t
+    return s.replace("〔", "(").replace("〕", ")")
+
+
+def reset_text(s):
+    """行使価額修正条項の文（届出書の「行使価額の修正」の欄）。断り書きの括弧を外し、文の切れ目で止める。"""
+    best = None
+    for m in re.finditer(r"\n\s*(?:\(?\d+\)?|[(（]\d+[)）])?\s*[..、]?\s*(?:本新株予約権の|第\d+回新株予約権の)?"
+                         r"(?:行使|転換)価額の修正(?:基準及び修正頻度|基準|条項|の基準)?(?!頻度|日)\s*(?:[:：｜\n]|(?=[(（]))", s):
+        seg = s[m.end():m.end() + 4000]
+        e = re.search(r"\n\s*(?:\(?\d+\)?)?\s*[..、]?\s*(?:本新株予約権の)?(?:(?:行使|転換)価額の(?:修正頻度|上限|下限|調整)|修正頻度|割当株式数の上限)", seg)
+        body = strip_notes(flat(seg[:e.start()] if e else seg[:1500]))
+        body = re.sub(r"^\s*(?:[(（]\d{1,2}[)）]|\d{1,2}\s*[.．、](?!\d)|\d{1,2}\s+(?!月|日|年))\s*", "", body)
+        if re.search(r"行わない|該当事項", body[:60]):
+            return "なし（固定）"
+        if re.search(r"修正", body) and len(body) >= 40:
+            best = body
+            break
+    if not best:
+        return None
+    best = re.sub(r"(?:以後)?下記「[^」]*」(?:欄(?:第\d+項)?)?に定める|欄外注\s*\d+[.．]?(?:\(\d+\))?に定める", "", best)
+    out = ""
+    for sent in re.findall(r"[^。]+。", best):
+        if re.match(r"\s*(?:なお、)?「?(?:取引日|修正日|VWAP)」?とは", sent):
+            continue
+        if out and len(out) + len(sent) > 320:
+            break
+        out += sent
+        if len(out) > 200:
+            break
+    return out or best[:300]
+
+
+def issue_date(s):
+    """発行日＝割当日（無ければ払込期日）。日付だけでない書き方はそのまま返す。"""
+    for label in ("割当日", "払込期日", "新株予約権の割当日"):
+        m = re.search(r"\n\s*" + label + r"\s*｜[\s｜]*([^｜]{4,200}?)\s*｜", s)
+        if m:
+            c = re.sub(r"\s+", " ", m.group(1)).strip()
+            d = re.match(DATE + r"\s*(?:[(（][^)）]{1,3}[)）])?\s*(?:とする。?)?(.*)$", c)
+            # 「2026年9月11日 本新株予約権付社債を割り当てる日は2026年9月11日とする。」も日付は1つ
+            if d and (not d.group(4).strip() or len({ymd(x) for x in re.finditer(DATE, c)}) == 1 and "いずれか" not in c):
+                return ymd(d)
+            if re.search(DATE, c):
+                return strip_notes(c)[:80]
+    return None
+
+
+PREV = r"(?:直前|前日|前取引日|前営業日|前の取引日|先立つ|前日付)"
+YEN = r"([\d,]+(?:\.\d+)?)"
+
+
+def base_price(body, init=None):
+    """基準株価：発行決議日の直前取引日の終値（算定の基準日の株価を含む）。{"値", "日"}。
+    「終値の50%(351円)」のように割合を掛けた後の金額や、期間の平均は拾わない。
+    当初行使価額（init）とかけ離れた値は、別の金額を拾っているので捨てる。"""
+    b = flat(body)
+    pats = [
+        r"決議[^。]{0,60}?" + PREV + r"[^。%]{0,110}?終値[^。%\d]{0,14}" + YEN + r"\s*円",
+        PREV + r"(?:取引日|営業日)?\s*[(（]\d{4}年\s*\d{1,2}月\s*\d{1,2}日[^。%]{0,90}?終値[^。%\d]{0,14}" + YEN + r"\s*円",
+        r"(?:評価|算定|価格算定)?基準日[^。%]{0,90}?(?:終値|株価)[^。%\d]{0,14}" + YEN + r"\s*円",
+        r"決議日[^。%前]{0,60}?終値[^。%\d]{0,14}" + YEN + r"\s*円",
+        r"決議[^。]{0,60}?" + PREV + r"[^。%]{0,110}?終値の100\s*%に相当する金額(?:である|\(|（)\s*" + YEN + r"\s*円",
+        YEN + r"\s*円\s*[(（][^。%()（）]{0,60}?" + PREV + r"[^。%()（）]{0,60}?終値(?:と同額|と同値)?\s*[)）]",
+        r"当社(?:普通株式)?の?株価\s*[(（:]?\s*(?:[(（][^)）%\d]{0,40}[)）])?\s*" + YEN + r"\s*円",
+    ]
+    for p in pats:
+        for m in re.finditer(p, b):
+            v, hit = num(m.group(1)), m.group(0)
+            if re.search(r"平均|高値|安値", hit[-40:]) or re.match(r"[)）]?\s*の平均", b[m.end():m.end() + 6]):
+                continue
+            if not v or (init and not 0.35 <= v / init <= 2.6):
+                continue
+            days = list(re.finditer(DATE, hit))
+            return {"値": v, "日": ymd(days[-1]) if days else None}
+    if init:
+        m = re.search(r"当初(?:行使|転換)価額(?:は|につきましては|については)[^。]{0,120}?" + PREV + r"[^。]{0,110}?"
+                      r"終値(?:の100\s*%|と同額|と同値|に相当する金額)", b)
+        if m:
+            days = list(re.finditer(DATE, m.group(0)))
+            return {"値": init, "日": ymd(days[-1]) if days else None}
+    return None
+
+
+def share_base(body):
+    """希薄化率と時価総額の分母：(発行済株式総数, 議決権総数)。届出書の本文から。"""
+    b = flat(body)
+    issued = votes = None
+    for m in re.finditer(r"発行済(?:普通)?株式(?:の)?(?:総数|数)[^。%個]{0,50}?([\d,]{6,})\s*株", b):
+        if re.search(r"割当後|行使後|増加|合算|潜在|目的", m.group(0)):
+            continue
+        issued = num(m.group(1))
+        break
+    for m in re.finditer(r"(?:総議決権(?:の)?(?:総)?数?|議決権(?:の)?(?:総個数|総数|個数))[^。%株]{0,50}?([\d,]{4,})\s*個", b):
+        if re.search(r"割当後|行使後|割当議決権|合算|増加", m.group(0) + b[max(0, m.start() - 12):m.start()]):
+            continue
+        v = num(m.group(1))
+        # 議決権×100株が発行済株式数とかけ離れるものは、割当分などの別の個数
+        if issued and not 0.6 <= v * 100 / issued <= 1.02:
+            continue
+        votes = v
+        break
+    return issued, votes
 
 
 # ---- 届出書全体の項目 --------------------------------------------------------
@@ -233,11 +366,15 @@ def parse_deal(text):
     m = re.search(r"【手取金の使途】", body)
     if m:
         seg = body[m.end():m.end() + 4000]
-        h = re.search(r"支出予定時期\s*｜", seg)
+        h = re.search(r"支出予定時期\s*｜", seg) or re.search(r"(?:支出|充当)予定(?:時期|期間|年月)\s*｜", seg)
         if h:
             cells = [c.strip() for c in seg[h.end():].split("｜")]
             row = []
             for c in cells:
+                # 見出しが2段の表（本新株式｜本新株予約権｜合計）は、2段目を読み飛ばす
+                if c == "合計" and not d["資金使途"] and row and not any(re.search(r"\d", x) for x in row):
+                    row = []
+                    continue
                 if c.startswith("(注)") or re.match(r"^(合計|計|合\s*計)$", c):
                     break
                 if not c:
@@ -246,7 +383,7 @@ def parse_deal(text):
                 # 時期のセル（2026年9月~2028年4月、2026年8月 など）で1行が終わる
                 if re.search(r"\d{4}年\s*\d{1,2}月|以降|随時", c) and len(row) >= 2:
                     amt = next((x for x in reversed(row[:-1]) if re.fullmatch(r"[\d,]+(?:\.\d+)?\s*(?:百万円|千円|円|億円)?", x)), None)
-                    what = " ".join(x for x in row[:-1] if x is not amt)
+                    what = " ".join(x for n, x in enumerate(row[:-1]) if x is not amt and not (n and re.fullmatch(r"[\d,]+(?:\.\d+)?|[-―—–]", x)))
                     d["資金使途"].append({"使途": re.sub(r"\s+", " ", what), "金額": amt, "支出予定時期": row[-1]})
                     row = []
         d["使途の単位"] = first(r"金額\s*[(（]([^)）]+)[)）]", seg) if m else None
@@ -267,6 +404,30 @@ def parse_deal(text):
     d["貸株"] = "有" if pos else "無" if neg else ("記載あり" if sents else None)
     d["貸株の内容"] = (re.sub(r"\s+", " ", re.sub(r"^[\s\S]*?(?:取決めの内容|株券貸借に関する契約)\s*", "", pos[0])).strip()[:200]
                      if pos else None)
+    if d["貸株"] in (None, "記載あり"):
+        # 「…株券の貸借に関する事項について…取決めの内容 該当事項なし」「契約を締結しておらず、またその予定もありません」→ 無。
+        # 「貸株契約を締結予定です」「貸株を（条件）行う予定です」「株式貸借契約を締結する予定です」→ 有。
+        fb = flat(body)
+        lend = [x + "。" for x in fb.split("。") if re.search(r"(?:貸株|株[券式]貸借|借株)", x)
+                and re.search(r"締結(?:する)?予定です|締結予定であり|行う予定です|貸株契約の条件に基づき", x) and "空売りを目的として" not in x]
+        head = re.search(r"株券の貸借に関する事項[^。]{0,90}?取決めの内容\s*(?:該当事項はございません|該当事項は?(?:なし|ありません)|該当なし|なし)", fb)
+        none = re.search(r"株券(?:の)?貸借に関する契約を締結しておらず、またその予定もありません", fb)
+        if lend:
+            d["貸株"], d["貸株の内容"] = "有", lend[0].strip()[-200:]
+        elif head or none:
+            d["貸株"] = "無"
     d["回号"] = [parse_tranche(no, kind, s) for no, kind, s in tranches(body)]
+    # 発行概要・会社概要の表のための項目
+    init = next((x["当初行使価額"] for x in d["回号"] if x["修正条項付"] and x["当初行使価額"]),
+                next((x["当初行使価額"] for x in d["回号"] if x["当初行使価額"]), None))
+    d["基準株価"] = base_price(body, init)
+    d["発行済株式総数"], d["議決権総数"] = share_base(body)
+    if d["決議日"] is None:
+        # 「本新株予約権の発行は、2025年12月3日付で会社法第370条…に基づく取締役会決議に代わる書面決議」
+        m = re.search(r"発行(?:について)?は、?\s*" + DATE + r"[^。]{0,60}?取締役会決議", flat(body)[:60000])
+        d["決議日"] = ymd(m) if m else None
+    d["本店"] = re.split(r"\s*[(（](?:注|上記|同所|[^()（）]*(?:登記上|移転))", flat(first(r"【本店の所在の場所】[\s｜]*([^｜]+?)\s*｜", t)) or "")[0].strip() or None
+    m = re.search(r"東京証券取引所[\s(（]*(プライム|スタンダード|グロース)|(名古屋|札幌|福岡)証券取引所", body)
+    d["市場_届出書"] = (m.group(1) or f"{m.group(2)}証券取引所") if m else None
     d["複数回号"] = "有" if len([x for x in d["回号"] if x["種類"] == "新株予約権"]) > 1 else "無"
     return d

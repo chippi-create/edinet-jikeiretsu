@@ -202,13 +202,16 @@ function companyRows(d) {
   ].map(([k, v]) => [k, Array(n).fill(has(v) ? String(v) : "—")]);
 }
 
+// 回号ごとの金額・株数は、たまたま同じ値でも結合しない
+const SPLIT = new Set(["調達予定額", "発行価額", "発行予定株数", "希薄化率"]);
+
 // 行 → セル。隣どうしで中身が同じ回号は1つに結合する
 function cellsOf(rows, title) {
   const n = rows[0][1].length;
   const out = title ? [[{ v: title, span: n + 1, c: "t" }]] : [];
   for (const [k, vs] of rows) {
     const line = [{ v: k, span: 1, c: "k" }];
-    vs.forEach((v, i) => { if (i && v === vs[i - 1]) line[line.length - 1].span++; else line.push({ v, span: 1, c: "" }); });
+    vs.forEach((v, i) => { if (i && v === vs[i - 1] && !SPLIT.has(k)) line[line.length - 1].span++; else line.push({ v, span: 1, c: "" }); });
     out.push(line);
   }
   return out;

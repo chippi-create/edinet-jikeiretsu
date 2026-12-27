@@ -9,6 +9,7 @@ ms_parse.py — 有価証券届出書の本文から、MSワラント（行使�
 入力は ms_probe.to_text と同じ形の文字列（表のセルは「｜」で区切る）。
 """
 import re
+from datetime import date
 import unicodedata
 
 
@@ -308,6 +309,30 @@ def base_price(body, init=None, day=None):
     if m and init and 0.35 <= num(m.group(1)) * 2 / init <= 2.6:
         return {"値": num(m.group(1)) * 2, "日": None}
     return None
+
+
+def pricing_day(body):
+    """条件決定日。決まっていれば日付、まだ幅（◯日から◯日までのいずれかの日）なら「未定」、その型でなければ None。"""
+    b = flat(body)
+    m = (re.search(DATE + r"\s*(?:\([月火水木金]\))?\s*[(（]\s*以下、?\s*「条件決定日」", b)
+         or re.search(DATE + r"\s*[)）]?\s*を条件決定日とし", b))
+    if m:
+        return ymd(m)
+    return "未定" if re.search(r"条件を決定する日として[^。]{0,120}?「条件決定日」", b) else None
+
+
+def pricing_price(body, day):
+    """条件決定日の直前取引日の終値。{"値", "日"}。はっきり書かれているものだけ。"""
+    b = flat(body)
+    hits = [{"値": num(m.group(4)), "日": ymd(m)} for p in (
+        r"評価基準日\s*[(（]" + DATE + r"[)）][^。]{0,120}?当社の株価\s*[(（]\s*" + YEN + r"\s*円",
+        DATE + r"[^。\d]{0,60}?終値(?:である)?\s*" + YEN + r"\s*円") for m in re.finditer(p, b)]
+    # 発行決議日の前日の株価も並べて書かれるので、条件決定日にいちばん近いものを選ぶ（連休をはさんでも5日以内）
+    hits = [h for h in hits if 0 < (date.fromisoformat(day) - date.fromisoformat(h["日"])).days <= 5]
+    if hits:
+        return max(hits, key=lambda h: h["日"])
+    m = re.search(r"株価\s*[(（]\s*発行決議日時点[:：]\s*[\d,.]+\s*円、\s*条件決定日時点[:：]\s*" + YEN + r"\s*円", b)
+    return {"値": num(m.group(1)), "日": None} if m else None
 
 
 def share_base(body):
@@ -979,6 +1004,12 @@ def parse_deal(text):
     init = next((x["当初行使価額"] for x in d["回号"] if x["修正条項付"] and x["当初行使価額"]),
                 next((x["当初行使価額"] for x in d["回号"] if x["当初行使価額"]), None))
     d["基準株価"] = base_price(body, init, d["決議日"])
+    # 条件決定日がある案件は、条件決定日の前日の株価で条件が決まる。発行決議日の前日の株価は使わない
+    d["条件決定日"] = pricing_day(body)
+    if d["条件決定日"] and d["条件決定日"] != "未定":
+        got = d["基準株価"]
+        near = got and got["日"] and 0 < (date.fromisoformat(d["条件決定日"]) - date.fromisoformat(got["日"])).days <= 5
+        d["基準株価"] = pricing_price(body, d["条件決定日"]) or (got if near else None)
     d["発行済株式総数"], d["議決権総数"] = share_base(body)
     if d["決議日"] is None:
         # 「本新株予約権の発行は、2025年12月3日付で会社法第370条…に基づく取締役会決議に代わる書面決議」

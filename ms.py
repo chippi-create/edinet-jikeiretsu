@@ -35,7 +35,7 @@ MS_LIMIT = int(os.environ.get("MS_LIMIT", "150") or 150)
 TYPES = ("030", "040")
 # 読み取り（ms_parse）の版。読み方を直したら変える。版が違うMSワラントの書類は取り直して読み直す
 # （MSワラントの書類だけなので数は少ない）。
-PARSE_VERSION = "2026-12-27 基準株価の読み取りを追加"
+PARSE_VERSION = "2026-12-27b 条件決定日の前日の株価"
 MARK = re.compile(r"行使価額修正条項付|転換価額の修正")
 
 
@@ -314,10 +314,12 @@ def build(st):
         # 届出書は決議した日に出す。提出日より後の日付は、条件決定日などを取り違えたもの
         if d["決議日"] and d["決議日"] > d["提出日"]:
             d["決議日"] = d["提出日"]
-        # 訂正届出書の株価が条件決定日のものなら、会社概要には決議日の前の株価（元の届出書）を使う
-        late = lambda b: bool(b and b.get("日") and d["決議日"] and b["日"] >= d["決議日"])
-        old = o.get("基準株価")
-        d["前日株価"] = d["基準株価"] if not late(d["基準株価"]) else None if late(old) else old
+        # 条件決定日がある案件は、条件決定日の前日の株価を使う。訂正届出書で決まるまでは決議日の前日の株価（決定前）
+        d["条件決定日"] = cur.get("条件決定日") or o.get("条件決定日")
+        if d["条件決定日"] and d["条件決定日"] != "未定":
+            d["基準株価"] = cur.get("基準株価")  # 読めなければ空欄。決議日の前日の株価で埋めない
+        elif d["基準株価"] and d["基準株価"].get("日") and d["決議日"] and d["基準株価"]["日"] >= d["決議日"]:
+            d["条件決定日"] = "後日"  # 「条件決定日」と呼ばないが、後日の取締役会で条件を決める型
     # 訂正届出書だけがあり、元の届出書を読めていないもの（期間の外など）も載せる
     seen = set(originals)
     for parent, fx in fixes.items():
@@ -329,7 +331,7 @@ def build(st):
             "docID": v["meta"]["docID"], "訂正": [], "訂正のみ": True,
             "提出日": (v["meta"]["submitDateTime"] or "")[:10], "コード": (v["meta"]["secCode"] or "")[:4],
             "会社名": v["meta"]["filerName"],
-            **{key: v.get(key) for key in DEAL_KEYS + INFO_KEYS}, "前日株価": v.get("基準株価"),
+            **{key: v.get(key) for key in DEAL_KEYS + INFO_KEYS}, "条件決定日": v.get("条件決定日"),
             "回号": v.get("回号", []),
         })
     deals.sort(key=lambda d: (d["決議日"] or d["提出日"] or ""), reverse=True)

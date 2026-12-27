@@ -335,6 +335,112 @@ def pricing_price(body, day):
     return {"値": num(m.group(1)), "日": None} if m else None
 
 
+def noparen(s):
+    """括弧書きを（入れ子も）すべて外す。"""
+    for _ in range(6):
+        n = re.sub(r"\([^()]{0,400}\)", "", s)  # 閉じ忘れの括弧で本文まで消さないよう、長さに上限を置く
+        if n == s:
+            break
+        s = n
+    return s
+
+
+def exercise_kind(body):
+    """会社が行使を求める条項の強さ。努力（努力義務）／義務（行使する義務）／前倒し（行使の開始を早めるだけ）／不明。
+    呼び方（行使要請・行使指示など）ではなく、割当先が負うものの書き方で分ける。"""
+    b = noparen(flat(body))
+    if re.search(r"行使するよう(?:最大限)?(?:努力|努め)", b):
+        return "努力"
+    if re.search(r"前倒し指示", b):
+        return "前倒し"
+    if (re.search(r"(?:数量?の?|全てにつき、|個数の)本?新株予約権を行使する義務を負|行使指示により、[^。]{0,60}?新株予約権を行使する義務を負", b)
+            or re.search(r"指示を受けた場合、[^。]{0,200}?行使しなければな", b)
+            or re.search(r"行使を請求した際には、[^。]{0,20}?拒否することができない", b)
+            or re.search(r"行使指示を受けた割当予定先は、[^。]{0,60}?新株予約権を行使する", b)):
+        return "義務"
+    return "不明"
+
+
+LEND = r"(?:貸株|借株|株[券式](?:消費)?貸借|借り受け|借入れ|借り入れ)"
+PERSON = r"[一-龥々ヶぁ-んァ-ヴー]{1,5}\s?[一-龥々ぁ-んァ-ヴー]{1,5}"
+
+
+def lender_name(name, b):
+    """貸し手の名前。「氏」を取り、届出書の中だけの略称（Gファンドなど）は正式な名前に直す。"""
+    name = re.sub(r"\s*氏$", "", re.sub(r"^以下、?", "", name.strip(" 、")))
+    if len(name) <= 20 and not re.search(r"株式会社|有限会社|組合|LIMITED|LLC|Ltd|\d名$|株主$", name):
+        q = re.escape(name)
+        m = (re.search(r"「" + q + r"(?:氏)?」", b))
+        if m:
+            left = b[max(0, m.start() - 260):m.start()]
+            f = re.search(r"([^。、()「」]{2,60}?)\((?:[^()]|\([^()]*\))*$", left)
+            full = re.sub(r"^.*?(?:である|に関して|に対して|との|及び|並びに|は、|(?<=[ぁ-ん])と)\s*", "", f.group(1)).strip() if f else ""
+            full = re.sub(r"^(?:.*である|以下、?)\s*", "", full)
+            if full and 2 <= len(full) <= 40 and not re.search(r"新株予約権|割当|契約|当社", full):
+                name = full
+    return re.sub(r"(?<=[a-z])(?=Pte\.)", " ", name)
+
+
+def stock_lender(body):
+    """借株の貸し手（誰から借りるか）。「名前（役割）」を「、」でつなぐ。書かれていない・読み取れないときは None。"""
+    b = flat(body)
+    s0 = noparen(re.sub(r"(?<=[A-Za-z])\s*[,，]\s*(?=[A-Z])", ", ", b))
+    S = [re.sub(r"^.*(?:取決めの内容|株券貸借に関する契約)\s*(?:該当事項(?:なし|はありません))?", "", x) for x in s0.split("。") if re.search(LEND, x)]
+    S = [x for x in S if re.search(r"株", x) and re.search(r"予定|締結|行って|合意", x) and not re.search(r"金銭消費貸借", x)]
+    W = r"((?:(?!行使に|目的|数量|範囲内|貴社|紹介|割当予定先である|行うために|当社は、|割当予定先は、|割当予定先が)[^。]){2,130}?)"
+    HEAD = r"(?:の発行に伴い|割当に伴い|の要請を受けて|行うために|^|\)、|貸株を、?)\s*、?\s*"
+    PS = [
+        HEAD + W + r"(?:は|が)、?(?:割当予定先の要請を受けて、)?その保有する当社普通株式",
+        r"(?:行うために|マッコーリーは|割当予定先は|EVO FUNDは|[Ff]undは)、?\s*" + W + r"(?:より|から)、?[^。]{0,60}?(?:当社普通株式|当社株式)[^。]{0,60}?" + LEND,
+        r"(?:割当予定先は|EVO FUNDは|限り|社は|^)、\s*" + W + r"(?:との間で|と)、?[^。]{0,140}?" + LEND,
+        HEAD + W + r"は、割当予定先との間で[^。]{0,260}?" + LEND,
+        HEAD + W + r"及び(?:EVO FUND|割当予定先)は、?[^。]{0,140}?" + LEND,
+        HEAD + r"(当社取引先である当社株主)との間で",
+        r"(企業内容等の開示に関する[^。]{0,80}?該当する[^。、]{2,20}?氏)が、割当予定先",
+    ]
+    whos = []
+    for p in PS:
+        for x in S:
+            if re.search(r"締結を行う予定は(?:ありません|ございません)|締結しておらず", x):
+                continue
+            whos = [m.group(1) for m in re.finditer(p, x)]
+            if whos:
+                break
+        if whos:
+            break
+    if not whos:
+        if re.search(r"貸株市場及び当社株主から借り入れ", s0):
+            return "貸株市場、当社株主"
+        return "市場" if re.search(r"貸株市場から借り入れ|市場から(?:の)?借株", s0) else None
+    out, seen = [], set()
+    for who in whos:
+        who = re.sub(r"^.*(?:の発行に伴い|割当に伴い|該当する)、?\s*", "", who)
+        who = re.sub(r"であり、かつ、?|であり、|であり(?=[^、]*である)", "＋", who)
+        who = re.sub(r"が代表取締役＋", "が代表取締役＋", who)
+        last = ""
+        who = re.sub(r"との間で.*$", "", who)
+        for x in re.split(r"及び|並びに|、", who):
+            x = x.strip(" 、")
+            m = re.match(r"(.*)である\s*(.+)$", x) or re.match(r"(.*(?:社長|会長|取締役|株主|役員))の\s*(.+)$", x)
+            if not m:
+                m = re.match(r"((?:当社)?(?:代表)?(?:取締役)?(?:社長|会長|取締役|株主))\s*(" + PERSON + r"\s?氏?)$", x)
+            role, name = (m.group(1), m.group(2)) if m else ("", x)
+            n = re.match(r"((?:当社)?代表取締役(?:社長|会長)?)\s*(.+)$", name)
+            if n:
+                role, name = role + "＋" + n.group(1), n.group(2)
+            if not role and last and re.fullmatch(PERSON + r"\s?氏?", name) and not re.search(r"株主|従業員|社", name):
+                role = last
+            last = role
+            name = lender_name(name, b)
+            roles = [re.sub(r"^当社の?", "", r).strip(" 、・") for r in role.split("＋")]
+            roles = [r for r in roles if r]
+            key = re.sub(r"\s", "", name)
+            if key and key not in seen:
+                seen.add(key)
+                out.append(f"{name}（{'・'.join(roles)}）" if roles else name)
+    return "、".join(out) or None
+
+
 def share_base(body):
     """希薄化率と時価総額の分母：(発行済株式総数, 議決権総数)。届出書の本文から。"""
     b = flat(body)
@@ -967,13 +1073,19 @@ def parse_deal(text):
             d["貸株"], d["貸株の内容"] = "有", lend[0].strip()[-200:]
         elif head or none:
             d["貸株"] = "無"
+    d["貸株の相手"] = stock_lender(body) if d["貸株"] in ("有", "記載あり") else None
+    if d["貸株"] == "記載あり" and d["貸株の相手"]:
+        d["貸株"] = "有"
     trs = tranches(body)
     d["回号"] = [parse_tranche(no, kind, s) for no, kind, s in trs]
     # 条項（行使指定・停止指定・行使コミット・コール・プット）は注記にまとめて書かれるので、本文全体から読む
     per, raws = clauses(body, list(dict.fromkeys(no for no, _, _ in trs)), int(d["決議日"][:4]) if d["決議日"] else None,
                         [no for no, kind, _ in trs if kind != "新株予約権"])
+    strength = exercise_kind(body)
     for x, (no, kind, s) in zip(d["回号"], trs):
         c = {k: dict(v) for k, v in per[no].items()}
+        if (c.get("行使指定") or {}).get("有無") == "有":
+            c["行使指定"]["強さ"] = strength
         c["コール"] = call_clause(s, body, no)
         raw = c["コール"].pop("原文", None)
         same = next((r for r in raws if r["条項"] == "コール" and r["文"] == raw), None)

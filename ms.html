@@ -170,10 +170,18 @@ function clauseText(t, k) {
   if (c.有無 === "要確認") return "記載あり（原文を確認）";
   if (c.有無 === "無") return k === "コール" && isCB(t) ? "新株予約権の取得条項は無（社債の繰上償還は届出書を確認）" : "無";
   const pts = (c.要点 || []).filter((x) => x !== "会社の任意の取得なし");
+  if (k === "行使指定") {
+    // 呼び名ではなく、割当先が負うもの（努力義務か、行使する義務か）で分ける
+    const POWER = { 努力: "行使要請：努力義務", 義務: "行使指定：コミット・行使義務あり", 前倒し: "前倒し指示：行使の開始を早めるもの" };
+    const own = { 努力: "行使要請", 義務: "行使指定" }[c.強さ];
+    const call = c.呼称 && c.呼称 !== own && c.強さ !== "前倒し" ? `、届出書の呼称は「${c.呼称}」` : "";
+    const rest = pts.filter((x) => !/努力義務|行使の開始を早められる/.test(x));
+    return `有（${POWER[c.強さ] || "努力義務か行使義務かは届出書から読み取れず"}${call}）` + rest.map((x) => `\n・${x}`).join("");
+  }
   const head = c.有無 === "一部" ? "無（会社の判断での取得はできない）" : `有${c.呼称 && c.呼称 !== k ? `（呼称：${c.呼称}）` : ""}`;
   return head + (pts.length ? pts.map((x) => `\n・${x}`).join("") : "（詳細は原文）");
 }
-const CLAUSE_ROWS = [["行使指定", "行使指定"], ["停止指定", "停止指定"], ["行使コミット", "行使コミット条項"], ["コール", "コール（会社が取得）"], ["プット", "プット（割当先が取得を請求）"]];
+const CLAUSE_ROWS = [["行使指定", "行使指定・行使要請"], ["停止指定", "停止指定"], ["行使コミット", "行使コミット条項"], ["コール", "コール（会社が取得）"], ["プット", "プット（割当先が取得を請求）"]];
 
 function issueRows(d) {
   const ts = d.回号 || [], base = d.基準株価 || null;
@@ -201,7 +209,7 @@ function issueRows(d) {
     return `${yen(t.下限行使価額)}円${r ? `（当初行使価額×${r}％）` : ""}`; }));
   rows.push(each("行使価額修正条項", (t) => t.修正条項の要約 || t.修正条項の文));
   for (const [k, label] of CLAUSE_ROWS) rows.push(each(label, (t) => clauseText(t, k)));
-  rows.push(all("借株の有無", d.貸株 === "記載あり" ? "記載あり（届出書を確認）" : d.貸株 || "記載なし"));
+  rows.push(all("借株の有無", d.貸株 === "記載あり" ? "記載あり（届出書を確認）" : d.貸株 === "有" && d.貸株の相手 ? `有（借入先：${d.貸株の相手}）` : d.貸株 || "記載なし"));
   const uses = d.資金使途 || [], priced = uses.filter((u) => has(u.金額));
   const unit = d.使途の単位 || "";
   rows.push(all("資金使途", (priced.length ? priced : uses).map((u) => {

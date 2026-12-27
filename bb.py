@@ -75,6 +75,7 @@ def scan(st):
 
 # ---------- 枠にまとめる ----------
 
+MANUAL = os.path.join("data", "bb_manual.json")
 FIELDS = ("総額", "株数", "割合", "開始", "終了", "方法")
 
 
@@ -141,6 +142,11 @@ def build():
     notes = []
     for fn in sorted(os.listdir(DIR)) if os.path.isdir(DIR) else []:
         notes += [n for n in po.load(os.path.join(DIR, fn), {}).values() if target(n["表題"])]
+    # PDFが画像などで機械では読めず、AIがPDFの画像を読んで入力したもの（お知らせのidごと）。画面では「目視入力」と印を付ける
+    manual = po.load(MANUAL, {})
+    for n in notes:
+        if n["id"] in manual:
+            n.update({"読めず": False, "手入力": True, **manual[n["id"]]})
     # 同じ日の中では、終了 → 新しい決議 の順に出ることがあるので時刻の順に見る
     notes.sort(key=lambda n: (n["日"], n.get("時刻") or "", n["id"]))
     by, alone = {}, []
@@ -241,6 +247,9 @@ def build():
                     if k != "方法" or not p.get(k):
                         p[k] = w[k]
             note(p, n, kind)
+            if n.get("手入力"):
+                p["手入力"] = True
+                p["変更"] += [c for c in n.get("枠の変更", []) if c not in p["変更"]]
             if n.get("途中変更日") and not any(c["日"] >= n["途中変更日"] for c in p["変更"]):
                 p["以前の変更"] = n["途中変更日"]
             elif p["収集前"] and not p["決議日"] and n["決議日候補"] and p["開始"] and max(n["決議日候補"]) > p["開始"]:

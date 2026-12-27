@@ -265,7 +265,7 @@ PREV = r"(?:直前|前日|前取引日|前営業日|前の取引日|先立つ|�
 YEN = r"([\d,]+(?:\.\d+)?)"
 
 
-def base_price(body, init=None):
+def base_price(body, init=None, day=None):
     """基準株価：発行決議日の直前取引日の終値（算定の基準日の株価を含む）。{"値", "日"}。
     「終値の50%(351円)」のように割合を掛けた後の金額や、期間の平均は拾わない。
     当初行使価額（init）とかけ離れた値は、別の金額を拾っているので捨てる。"""
@@ -287,6 +287,9 @@ def base_price(body, init=None):
             if not v or (init and not 0.35 <= v / init <= 2.6):
                 continue
             days = list(re.finditer(DATE, hit))
+            # 「前回の発行決議日の直前取引日（1年前）の終値」を拾わない
+            if days and day and ymd(days[-1])[:7] < f"{int(day[:4]) - (int(day[5:7]) <= 2)}-{(int(day[5:7]) - 3) % 12 + 1:02d}":
+                continue
             return {"値": v, "日": ymd(days[-1]) if days else None}
     if init:
         m = re.search(r"当初(?:行使|転換)価額(?:は|につきましては|については)[^。]{0,120}?" + PREV + r"[^。]{0,110}?"
@@ -294,6 +297,16 @@ def base_price(body, init=None):
         if m:
             days = list(re.finditer(DATE, m.group(0)))
             return {"値": init, "日": ymd(days[-1]) if days else None}
+    # 算定の前提として書かれた株価「当初株価(91円)」「当社株式の株価(625円)」、「直前営業日の…終値817円」
+    for p in (r"(?:当初株価|当社(?:普通)?株式の株価)\s*[(（]\s*" + YEN + r"\s*円\s*[)）]",
+              r"直前(?:営業日|取引日)の(?:東京証券取引所における)?当社普通株式の(?:普通取引の)?終値\s*" + YEN + r"\s*円"):
+        m = re.search(p, b)
+        if m and init and 0.35 <= num(m.group(1)) / init <= 2.6:
+            return {"値": num(m.group(1)), "日": None}
+    # 「47.0円(発行決議日の直前取引日の終値の50%…小数第2位まで算出」。小数まで出しているので割り戻しても誤差が出ない
+    m = re.search(YEN + r"\s*円\s*[(（]発行決議日の直前取引日の[^。()（）]{0,20}?終値の50\s*%に相当する金額[^。()（）]{0,6}円位未満小数第2位まで算出", b)
+    if m and init and 0.35 <= num(m.group(1)) * 2 / init <= 2.6:
+        return {"値": num(m.group(1)) * 2, "日": None}
     return None
 
 
@@ -847,7 +860,7 @@ def parse_deal(text):
     # 決議日は、募集の条件の注記（「(注)1.…の発行は、◯年◯月◯日開催の当社取締役会において決議…」）から取る。
     # 本文全体から探すと、過去の決議や更生手続の開始日を拾う（キャンバスで2023年、トーシンHDで更生手続の開始日）。
     # 書き方：2025年2月21日(金)(以下「発行決議日」という。)付の当社の取締役会決議／開催の取締役会にて
-    RES = (DATE + r"(?:\([^)]*\)){0,2}\s*(?:に開催された|開催の|付の|付|の)?\s*(?:当社の?)?(?:臨時)?"
+    RES = (DATE + r"(?:\([^)]*\)){0,2}\s*(?:に開催された|に開催した|開催の|付の|付|の)?\s*(?:当社の?)?(?:臨時)?"
            r"取締役会(?:\([^)]*\))?\s*(?:において|決議|の決議|で|にて)")
     # 最初の(注)が表の中の注記のこと（MSCB）があるので、前のほうの(注)を順に見る
     m = None
@@ -965,7 +978,7 @@ def parse_deal(text):
     # 発行概要・会社概要の表のための項目
     init = next((x["当初行使価額"] for x in d["回号"] if x["修正条項付"] and x["当初行使価額"]),
                 next((x["当初行使価額"] for x in d["回号"] if x["当初行使価額"]), None))
-    d["基準株価"] = base_price(body, init)
+    d["基準株価"] = base_price(body, init, d["決議日"])
     d["発行済株式総数"], d["議決権総数"] = share_base(body)
     if d["決議日"] is None:
         # 「本新株予約権の発行は、2025年12月3日付で会社法第370条…に基づく取締役会決議に代わる書面決議」

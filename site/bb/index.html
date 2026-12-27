@@ -83,6 +83,7 @@ tr.open td{background:#EEF4FB}
     </select>
     <button class="btn" id="copy">表をコピー（Excel用）</button>
     <button class="btn" id="csv">CSVで保存</button>
+    <label style="font-size:12px"><input type="checkbox" id="uri"> 売出と同時のものだけ</label>
     <span id="copymsg" class="count" style="padding:0"></span>
   </div>
   <div class="count" id="count">読み込んでいます…</div>
@@ -93,7 +94,8 @@ tr.open td{background:#EEF4FB}
     状況：「終了」「中止」は、そのお知らせが出たものです。「期間満了（結果未確認）」は、取得期間が過ぎても終了のお知らせをまだ確認できていないものです。<br>
     取得総額・株数・取得期間は最新の値で、変更があったものは変更前の値を下に小さく添えています。割合は、発行済株式総数（自己株式を除く）に対する割合で、お知らせに書かれた値です。<br>
     取得済み・進み具合は、お知らせに書かれた累計です（時点は行をクリックすると出ます）。毎月の初めに前月分が出ることが多く、最新の取得数とは差があります。進み具合は、取得済みの金額÷取得総額の上限です。<br>
-    2026年11月26日以降のお知らせから集めています。それより前に決議された枠は、途中経過のお知らせに書かれた決議内容から作っているため、取得状況のお知らせを出していない会社の枠は入っていません。<br>
+    「売出と同時」は、公募増資・売出一覧にある売出しと、同じ日に決議した自社株買いです（立会外分売は含みません）。<br>
+    2026年11月18日以降のお知らせから集めています。それより前に決議された枠は、途中経過のお知らせに書かれた決議内容から作っているため、取得状況のお知らせを出していない会社の枠は入っていません。<br>
     <span id="alone"></span>
     出典：TDnet（東京証券取引所）の適時開示、JPXの上場銘柄一覧。お知らせの本文は転載していません。TDnetの公開は約1か月なので、古いお知らせのリンクは開けなくなります。必ず元の開示で確かめてください。
   </div>
@@ -105,6 +107,7 @@ const no = (v) => v === null || v === undefined || v === "";
 const int = (v) => no(v) ? "—" : Number(v).toLocaleString("ja-JP");
 const oku = (v) => no(v) ? "—" : (v / 1e8).toLocaleString("ja-JP", { maximumFractionDigits: v < 1e9 ? 2 : 1 });
 const yy = (s) => String(s || "").replace(/^\d{2}(\d{2})-(\d{2})-(\d{2})$/, "$1/$2/$3");
+const ymds = (s) => String(s || "").replace(/(\d{2})(\d{2})-(\d{2})-(\d{2})/g, "$2/$3/$4");
 const val = (v) => no(v) ? "—" : v;
 const tdnet = (id) => `https://www.release.tdnet.info/inbs/${id}.pdf`;
 let deals = [], openKey = null;
@@ -128,10 +131,10 @@ const got = (d) => d.累計 || {};
 
 // [見出し, 画面の表示（HTML）, class, コピー・CSVの値]
 const COLS = [
-  ["状況", (d) => `<span class="st ${stateClass(d.状況)}">${esc(d.状況)}</span>` + changed(d).map((x) => `<span class="up">${x}</span>`).join(""), "l", (d) => [d.状況, ...changed(d)].join("・")],
+  ["状況", (d) => `<span class="st ${stateClass(d.状況)}">${esc(d.状況)}</span>` + changed(d).map((x) => `<span class="up">${x}</span>`).join("") + (d.状況 === "中止" && d.終わり ? `<span class="old">${yy(d.終わり.日)}に中止</span>` : ""), "l", (d) => [d.状況, ...changed(d)].join("・")],
   ["決議日", (d) => yy(d.決議日) || "—", "l", (d) => yy(d.決議日)],
   ["銘柄コード", (d) => esc(d.コード), "l", (d) => d.コード],
-  ["会社名", (d) => esc(d.会社名) + (d.確認?.length ? `<span class="tag">要確認</span>` : "") + (d.手入力 ? `<span class="tag">目視入力</span>` : ""), "l name", (d) => d.会社名],
+  ["会社名", (d) => esc(d.会社名) + (d.確認?.length ? `<span class="tag">要確認</span>` : "") + (d.手入力 ? `<span class="tag">目視入力</span>` : "") + (d.売出 ? `<span class="tag" style="background:#FFF4E5;border-color:#F0C27B">売出と同時</span>` : ""), "l name", (d) => d.会社名],
   ["取得総額の上限（億円）", (d) => oku(d.総額) + old(d, "総額", oku), "", (d) => d.総額],
   ["株数の上限", (d) => int(d.株数) + old(d, "株数", int), "", (d) => d.株数],
   ["発行済株式に対する割合", (d) => no(d.割合) ? "—" : `${d.割合}%`, "", (d) => no(d.割合) ? "" : `${d.割合}%`],
@@ -143,12 +146,13 @@ const COLS = [
   ["進み具合（金額）", (d) => no(d.進み_金額) ? "—" : `<span class="bar"><i style="width:${Math.min(d.進み_金額, 100)}%"></i></span>${d.進み_金額.toFixed(1)}%`, "", (d) => no(d.進み_金額) ? "" : `${d.進み_金額}%`],
   ["市場", (d) => esc(val(d.市場)), "l", (d) => d.市場],
   ["業種", (d) => esc(val(d.業種)), "l", (d) => d.業種],
+  ["同時の売出の規模（億円）", (d) => d.売出 ? oku(d.売出.規模) : "", "", (d) => d.売出?.規模],
 ];
 
 function filtered() {
-  const q = $("q").value.trim().toLowerCase(), s = $("st").value, h = $("how").value, m = $("mkt").value, p = Number($("pct").value);
+  const q = $("q").value.trim().toLowerCase(), s = $("st").value, h = $("how").value, m = $("mkt").value, p = Number($("pct").value), u = $("uri").checked;
   return deals.filter((d) => (!s || (s === "変更" ? changed(d).length : d.状況 === s)) && (!h || (d.方法 || "").includes(h))
-    && (!m || d.市場 === m) && (!p || (d.割合 || 0) >= p)
+    && (!u || d.売出) && (!m || d.市場 === m) && (!p || (d.割合 || 0) >= p)
     && (!q || `${d.コード} ${d.会社名} ${d.業種 || ""}`.toLowerCase().includes(q)));
 }
 
@@ -175,6 +179,15 @@ function detail(d) {
       ["理由の区分", esc((d.理由 || []).join("、") || "—")],
       ...(d.確認?.length ? [["要確認", esc(d.確認.join("。"))]] : []),
     ])}</div>
+    ${d.売出 ? `<div><h4>同じ日に決めた売出し</h4>${kv([
+      ["売出の規模（OA込み）", no(d.売出.規模) ? "—" : `${oku(d.売出.規模)}億円`],
+      ["売出株数", no(d.売出.株数) ? "—" : `${int(d.売出.株数)}株${d.売出.OA ? `（ほかにOA ${int(d.売出.OA)}株）` : ""}`],
+      ["議決権株式数に対する割合（OA込み）", no(d.売出.割合) ? "—" : `${d.売出.割合}%`],
+      ["売出価格", no(d.売出.売出価格) ? "—" : `${int(d.売出.売出価格)}円`],
+      ["条件決定日", (esc(ymds(d.売出.条件決定日)) || "—") + (d.売出.確定 || !d.売出.条件決定日 ? "" : "（予定）")],
+      ["受渡日", (esc(ymds(d.売出.受渡日)) || "—") + (d.売出.確定 || !d.売出.受渡日 ? "" : "（予定）")],
+      ["自社株買いの上限÷売出の規模", d.総額 && d.売出.規模 ? `${(d.総額 / d.売出.規模 * 100).toFixed(1)}%` : "—"],
+    ])}<p style="font-size:11px;margin:8px 0 0"><a href="/po/?q=${esc(d.コード)}">公募増資・売出一覧で見る</a></p></div>` : ""}
     <div><h4>枠の変更</h4>${hist || past ? `<table class="kv">${past}${hist}</table>` : "なし"}
       ${d.収集前 ? `<p style="font-size:11px;color:var(--mute);margin:8px 0 0">決議のお知らせは集め始める前のもので、途中経過のお知らせに書かれた決議内容から作っています。</p>` : ""}</div>
     <div><h4>お知らせ（TDnetの公開は約1か月）</h4><table class="kv">${notes}</table></div>
@@ -190,7 +203,7 @@ function render() {
   }
   $("tbl").innerHTML = body;
   const sum = list.reduce((a, d) => a + (d.総額 || 0), 0);
-  $("count").textContent = list.length ? `${list.length}件　取得総額の上限の合計 ${(sum / 1e12).toLocaleString("ja-JP", { maximumFractionDigits: 2 })}兆円` : "該当する取得枠はありません";
+  $("count").textContent = list.length ? `${list.length}件　取得総額の上限の合計 ${sum >= 1e12 ? `${(sum / 1e12).toFixed(2)}兆円` : `${(sum / 1e8).toLocaleString("ja-JP", { maximumFractionDigits: 1 })}億円`}` : "該当する取得枠はありません";
   for (const tr of $("tbl").querySelectorAll("tr.deal")) tr.onclick = () => { openKey = openKey === Number(tr.dataset.k) ? null : Number(tr.dataset.k); render(); };
 }
 
@@ -219,9 +232,10 @@ fetch("/bb.json").then((r) => r.json()).then((j) => {
   const mk = [...new Set(deals.map((d) => d.市場).filter(Boolean))].sort();
   $("mkt").innerHTML += mk.map((m) => `<option>${esc(m)}</option>`).join("");
   if (j.alone?.length) $("alone").innerHTML = `読み取れず、一覧に入れられなかったお知らせ：${j.alone.map((n) => `<a href="${tdnet(n.id)}" target="_blank" rel="noopener">${esc(n.会社名)}（${esc(n.コード)}、${yy(n.日)}）</a>`).join("、")}<br>`;
+  $("q").value = new URLSearchParams(location.search).get("q") || "";
   render();
 }).catch(() => { $("count").textContent = "一覧を読み込めませんでした。"; });
-for (const id of ["q", "st", "how", "mkt", "pct"]) $(id).addEventListener("input", render);
+for (const id of ["q", "st", "how", "mkt", "pct", "uri"]) $(id).addEventListener("input", render);
 $("csv").onclick = csv;
 $("copy").onclick = copy;
 </script>

@@ -66,6 +66,7 @@ tr.open td{background:#EEF4FB}
     </select>
     <select id="mkt"><option value="">すべての市場</option></select>
     <label style="font-size:12px"><input type="checkbox" id="blank" checked> 空欄の列も出す</label>
+    <label style="font-size:12px"><input type="checkbox" id="bb"> 自社株買いと同時のものだけ</label>
     <button class="btn" id="copy">表をコピー（Excel用）</button>
     <button class="btn" id="csv">CSVで保存</button>
     <span id="copymsg" class="count" style="padding:0"></span>
@@ -79,6 +80,7 @@ tr.open td{background:#EEF4FB}
     OA＝オーバーアロットメントによる売出し。OA予定株数は決議のお知らせの上限、OA実施株数は価格等の決定のお知らせで確定した株数です。「OA込み」はOA分を含めた値です。<br>
     基準株価は、公募・売出しは算定基準日の終値、第三者割当は決議の前営業日の終値です。募集価格は発行価格（無ければ売出価格・処分価額）、引受価額は決定のお知らせの引受価額（公募は払込金額）です。<br>
     売先指定先は、市場外の相対取引の買い手（資本業務提携の相手）か親引け先です。売出人数はお知らせの売出人を名前で法人・個人に分けて数えています（OAの売出人＝証券会社は除く）。自己株式取得数/発行済株式数は、同時に開示した自己株式取得のお知らせの「取得し得る株式の総数」の割合（発行済株式総数（自己株式を除く）に対する）です。<br>
+    「自社株買いと同時」は、売出しと同じ日に自社株買いも発表したものです。右端の2列（自社株買いの上限、売出の規模に対する割合）は画面だけの列で、コピーとCSVには入りません。集め始める前の自社株買いは「—」です。<br>
     「表をコピー」はExcelにそのまま貼れる形（タブ区切り、空欄の列を含む）です。数字は株・円の元の値で、ディールサイズは円です。<br>
     「OA込」の値の考え方：OAに伴う第三者割当がある案件ではOA分を新株（希薄化）として、無い案件（グリーンシューオプション）では売出として数えます。<br>
     議決権株式数＝有報の「議決権の状況」の議決権の個数×単元株式数（単元未満株・自己株式を除く）。希薄化率＝（新株＋自己株式処分）÷議決権株式数、売出の割合＝売出株式数÷議決権株式数。<br>
@@ -95,7 +97,7 @@ const pct = (v) => no(v) ? "—" : `${Number(v).toFixed(2)}%`;
 const oku = (v) => no(v) ? "—" : (v / 1e8).toLocaleString("ja-JP", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const val = (v) => no(v) ? "—" : v;
 const tdnet = (id) => `https://www.release.tdnet.info/inbs/${id}.pdf`;
-let deals = [], openKey = null;
+let deals = [], openKey = null, link = {};
 const key = (d) => `${d.コード}-${d.決議日}`;
 
 // 条件決定日・受渡日：確定していなければ予定（灰色）
@@ -152,10 +154,15 @@ const COLS = [
   ["ディールサイズ（ＯＡ抜き・億円）", (d) => oku(d.募集金額_OA除く), "", null, (d) => d.募集金額_OA除く],
   ["ディールサイズ（ＯＡ込み・億円）", (d) => oku(d.募集金額_OA含む), "oa", null, (d) => d.募集金額_OA含む],
 ];
+// 画面だけの列。Excelの台帳に貼る並びを変えないよう、コピーとCSVには入れない
+const EXTRA = [
+  ["同時の自社株買いの上限（億円）", (d) => link[key(d)] ? oku(link[key(d)].総額) : "", ""],
+  ["自社株買い÷売出の規模（ＯＡ込み）", (d) => link[key(d)] ? (no(link[key(d)].対売出) ? "—" : `${link[key(d)].対売出.toFixed(1)}%`) : "", ""],
+];
 
 function filtered() {
   const q = $("q").value.trim().toLowerCase(), k = $("kind").value, m = $("mkt").value;
-  return deals.filter((d) => (!k || (d.種類 || "").includes(k)) && (!m || d.市場 === m)
+  return deals.filter((d) => (!$("bb").checked || link[key(d)]) && (!k || (d.種類 || "").includes(k)) && (!m || d.市場 === m)
     && (!q || `${d.コード} ${d.会社名} ${d.業種 || ""}`.toLowerCase().includes(q)));
 }
 
@@ -174,6 +181,7 @@ function detail(d) {
       ["売出人", (d.売出人 || []).map(([n, k]) => `${esc(n)}（${esc(k)}）`).join("<br>") || "—"],
       ["OAに伴う第三者割当", d.OA三者_確定 ? `${int(d.OA三者_確定)}株を発行（確定）` : (d.OA三者 ? `${int(d.OA三者)}株まで` : "—")],
       ["同時の自己株式取得", d.自己株取得 ? `${int(d.自己株取得.株数)}株まで（発行済株式総数（自己株式を除く）の${d.自己株取得.割合}%）` : "—"],
+      ...(link[key(d)] ? [["同じ日に決めた自社株買い", (b => no(b.総額) && no(b.株数) ? "あり（金額は未収集）" : `${oku(b.総額)}億円・${int(b.株数)}株まで、${yy(b.開始)}～${yy(b.終了)}、${esc(b.状況)}　<a href="/bb/?q=${esc(d.コード)}">自社株買い一覧で見る</a>`)(link[key(d)])]] : []),
       ["議決権株式数", `${int(d.議決権株式数)}${d.議決権の基準 ? `（${esc(d.議決権の基準)}の有報）` : ""}`],
       ["希薄化率（OA込）", `${pct(d.希薄化率_OA除く)}（${pct(d.希薄化率_OA含む)}）`],
       ["売出の割合（OA込）", `${pct(d.売出の割合_OA除く)}（${pct(d.売出の割合_OA含む)}）`],
@@ -185,7 +193,7 @@ function detail(d) {
   </div>`;
 }
 
-const shown = () => $("blank").checked ? COLS : COLS.filter(([, , c]) => c !== "blank");
+const shown = () => [...($("blank").checked ? COLS : COLS.filter(([, , c]) => c !== "blank")), ...EXTRA];
 
 function render() {
   const list = filtered();
@@ -197,6 +205,7 @@ function render() {
       let v = esc(f(d));
       if (plan && plan(d) && v !== "—") v = `<span class="plan">${v}（予定）</span>`;
       if (h === "会社名") v += `<span class="tag">${esc(d.種類 || "")}</span>` + (d.市場外 ? `<span class="tag" style="background:#FFF4E5;border-color:#F0C27B">市場外の相対取引</span>` : "")
+        + (link[key(d)] ? `<span class="tag" style="background:#E8F3EC;border-color:#A9D1B8">自社株買いと同時</span>` : "")
         + (d.状態 === "中止" ? `<span class="tag" style="background:#FDECEC;border-color:#E8A0A0">中止</span>` : "");
       // 長い文は2行で切る（全文は行をクリックした詳細とCSVで）
       if ((c || "").includes("wide")) v = `<div class="clip" title="${esc(f(d))}">${v}</div>`;
@@ -242,14 +251,16 @@ function csv() {
   a.click();
 }
 
-fetch("/po.json").then((r) => r.json()).then((j) => {
+Promise.all([fetch("/po.json").then((r) => r.json()), fetch("/po_bb.json").then((r) => r.ok ? r.json() : {}).catch(() => ({}))]).then(([j, l]) => {
+  link = l;
+  $("q").value = new URLSearchParams(location.search).get("q") || "";
   deals = j.deals || [];
   $("gen").textContent = j.generated ? `更新：${j.generated.slice(0, 10)}` : "";
   const mk = [...new Set(deals.map((d) => d.市場).filter(Boolean))].sort();
   $("mkt").innerHTML += mk.map((m) => `<option>${esc(m)}</option>`).join("");
   render();
 }).catch(() => { $("count").textContent = "一覧を読み込めませんでした。"; });
-for (const id of ["q", "kind", "mkt", "blank"]) $(id).addEventListener("input", render);
+for (const id of ["q", "kind", "mkt", "blank", "bb"]) $(id).addEventListener("input", render);
 $("csv").onclick = csv;
 $("copy").onclick = copy;
 </script>

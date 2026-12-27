@@ -313,6 +313,13 @@ def main():
         with open(os.path.join(SITE, name, "index.html"), "w", encoding="utf-8") as f:
             f.write(page)
 
+    link = os.path.join(HERE, "data", "po_bb.json")  # 売出しと同じ日に決めた自社株買い（bb.py）
+    if os.path.exists(link):
+        with open(link, encoding="utf-8") as f:
+            body = f.read()
+        with open(os.path.join(SITE, "po_bb.json"), "w", encoding="utf-8") as f:
+            f.write(body)
+
     # 所有者別・大株主の期ごとの記録。2期以上ある会社だけ配る（1期なら最新の表と同じ）。
     # 区分名は最新の表と同じようにそろえる。
     has_oh = set()

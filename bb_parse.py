@@ -64,6 +64,8 @@ def flat(raw):
 
 
 def kind_of(title):
+    if re.match(r"自己株式の公開買付け?の?開始", title):
+        return "買付"  # 枠は先に決議していて、公開買付けを始めたというお知らせ
     t = re.sub(r"\s", "", title).replace("定款の一部変更", "")
     if re.search(r"一部訂正|^[(（]訂正", t):
         return "訂正"
@@ -166,7 +168,11 @@ def dones(t, lim):
         if any(x["at"] == m.start() for x in lim) or re.match(r"\(上限\)|を上限", t[m.end():m.end() + 6]):
             continue
         y = re.search(SUM + r"[^\d]{0,24}?" + YEN, t[m.end():m.end() + 260]) or re.search(SUM + r"[^\d]{0,24}?" + YEN, t[max(0, m.start() - 80):m.start()])
-        out.append({"株数": jnum(m.group(1)), "金額": jnum(y.group(1)) if y else None, "at": m.start()})
+        n, v = jnum(m.group(1)), jnum(y.group(1)) if y else None
+        # 「取得価額 428円」と1株の値段だけが書かれているもの（市進HD）
+        if n and v and n >= 100 and v < n:
+            v = v * n
+        out.append({"株数": n, "金額": v, "at": m.start()})
     return out
 
 
@@ -175,6 +181,13 @@ def changes(t):
     i = t.find("変更前")
     if i < 0:
         return None
+    # 「＜変更前＞（枠の全部）＜変更後＞（枠の全部）」と縦に並べて書くもの
+    j = t.find("変更後", i)
+    if j > 0:
+        a, b = limits(t[i:j]), limits(t[j:j + 900])
+        if a and b and a[0]["総額"] and b[0]["総額"]:
+            keep = ("株数", "割合", "総額", "開始", "終了")
+            return [{k: x[k] for k in keep if x[k] is not None} for x in (a[0], b[0])]
     s = t[i:i + 1500]
     out = [{}, {}]
 
@@ -230,12 +243,30 @@ def parse(raw, title):
         if m:
             s, e = period(t)
             L = [{"株数": jnum(m.group(1)), "割合": None, "総額": jnum(y.group(1)) if y else None, "開始": s, "終了": e, "方法": "公開買付け", "at": -1}]
+    # 公開買付けの決議は、枠の期間を注に書く（買付け等の期間とは別）
+    m = re.search(r"取得することができる期間は、?" + RANGE, t)
+    if m and d["種別"] == "決議":
+        for x in L:
+            x["開始"], x["終了"] = to_range(m)
+    # 効力の生じた株式分割で上限の株数が調整されたもの
+    m = re.search(D + r"を効力発生日.{0,120}?調整され[^\d]{0,4}" + SH + r"\(上限\)", t)
+    if m and d["お知らせ日"] and ymd(m) <= d["お知らせ日"]:
+        for x in L:
+            x["株数"] = jnum(m.group(4))
+    # 前の枠を中止して新しい枠を決めるお知らせ（山九）
+    if d["種別"] == "中止" and re.search(r"新規の?自己株|新たな自己株", title) and len(L) > 1:
+        d["新しい枠"] = {k: v for k, v in L[-1].items() if k != "at"}
+        L = L[:1]
     d["枠"] = [{k: v for k, v in x.items() if k != "at"} for x in L]
     d["変更"] = changes(t) if d["種別"] == "変更" else None
     if d["変更"] and re.search(r"新たな", title):
         i = t.find("新たな自己株式取得に係る事項の内容")
         d["新しい枠"] = next(({k: v for k, v in x.items() if k != "at"} for x in L if 0 < i < x["at"]), None)
     dn = dones(t, L)
+    # 終わった取得の実績を「取得する株式の総数」の見出しで書き、後ろに決議の内容（上限）を並べるもの（シイエム・シイ）
+    if d["種別"] == "終了" and not dn and len(L) > 1 and re.search(r"取得(?:完了)?日", t) and not re.match(r"[^)]{0,40}上限", t[L[0]["at"]:L[0]["at"] + 40]):
+        dn = [{"株数": L[0]["株数"], "金額": L[0]["総額"], "at": L[0]["at"]}]
+        d["枠"] = d["枠"][1:]
     d["今回"] = {k: dn[0][k] for k in ("株数", "金額")} if dn else None
     # 累計は「累計」の見出しの後にあるもの。無ければ、2つ以上書かれたうちの最も多いもの
     # 「2027年2月期に取得した累計」（年度の合計）は、この枠の累計ではない
@@ -270,6 +301,8 @@ def parse(raw, title):
     # 訂正後の枠
     m = re.search(r"訂正後[^\d]{0,3}(?:.{0,60}?)" + SH + r"\(上限\)(?:\([^%]{0,60}?(\d+(?:\.\d+)?)%)?", t)
     d["訂正後"] = {"株数": jnum(m.group(1)), "割合": float(m.group(2)) if m.group(2) else None} if d["種別"] == "訂正" and m else None
+    m = re.search(r"訂正後.{0,30}?取得期間" + RANGE, t)
+    d["訂正後期間"] = to_range(m) if d["種別"] == "訂正" and m else None
     m = re.search(r"消却(?:する|予定|した)(?:当社)?(?:普通)?" + WHAT + r"[^\d。]{0,20}?" + SH, t)
     d["消却株数"] = jnum(m.group(1)) if m else None
     m = re.search(r"消却(?:の)?(?:実施|効力発生)?(?:予定)?日[^\d。]{0,8}" + D, t)

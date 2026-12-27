@@ -23,12 +23,13 @@ import po
 DIR = os.path.join("data", "bb")
 STATE = os.path.join("data", "bb_state.json")
 OUT = os.path.join("data", "bb.json")
+LINK = os.path.join("data", "po_bb.json")
 BB_DAYS = int(os.environ.get("BB_DAYS", "4") or 4)
 # 読み取りの版。読み方を直したら変える。PDFが残っている間（約1か月）のお知らせだけ読み直せる
-PARSE_VERSION = "2026-12-27a"
+PARSE_VERSION = "2026-12-27b"
 
 INC = r"自己株|自社株|自己の株式|自己投資口"
-EXC = r"処分|信託|新株予約権|譲渡制限|無償取得|応募結果|応募に関する|子会社による|予約取引|成長戦略|発行済株式総数及び自己株式数"
+EXC = r"処分|信託|新株予約権|譲渡制限|無償取得|応募結果|応募に関する|への応募|事後調整|子会社による|予約取引|成長戦略|発行済株式総数及び自己株式数"
 
 
 def log(*a):
@@ -138,6 +139,29 @@ def new(n, w, start_known):
     return p
 
 
+def link_po(deals):
+    """売出しと同じ日に決めた自社株買いを、公募増資・売出一覧（po.py の data/po.json）と結び付ける。"""
+    links = {}
+    for o in po.load(po.OUT, {}).get("deals", []):
+        if "売出" not in (o.get("種類") or ""):
+            continue
+        same = [p for p in deals if p["コード"] == o["コード"] and p["決議日"] == o["決議日"] and p["状況"] != "中止"]
+        named = any(re.search(r"(?:自己株|自社株).{0,12}(?:取得|買付).{0,40}(?:決定|決議|買付)|(?:自己株|自社株).{0,8}取得に関する", t) for t in o.get("同時開示") or [])
+        if not same and not named:
+            continue
+        size = o.get("募集金額_OA含む")
+        p = same[-1] if same else {}
+        links[f"{o['コード']}-{o['決議日']}"] = {
+            **{k: p.get(k) for k in ("総額", "株数", "割合", "開始", "終了", "方法", "状況")},
+            "対売出": round(p["総額"] / size * 100, 1) if p.get("総額") and size else None}
+        if p:
+            p["売出"] = {"決議日": o["決議日"], "状態": o.get("状態"), "株数": o.get("売出"), "OA": o.get("OA実施", o.get("OA予定")), "規模": size,
+                       "割合": o.get("売出の割合_OA含む"), "売出価格": o.get("売出価格"),
+                       "条件決定日": o.get("条件決定日") or o.get("条件決定日_予定"), "受渡日": o.get("受渡日") or o.get("受渡日_予定"),
+                       "確定": bool(o.get("条件決定日"))}
+    return links
+
+
 def build():
     notes = []
     for fn in sorted(os.listdir(DIR)) if os.path.isdir(DIR) else []:
@@ -181,6 +205,9 @@ def build():
                 ps.append(p)
             p["理由"] = n["理由"]
             note(p, n, "決議")
+        elif kind == "変更" and "公開買付届出書" in n["表題"] and any(not x["終わり"] for x in ps):
+            p = [x for x in ps if not x["終わり"]][-1]  # 公開買付けの日程の変更。枠そのものは変わらない
+            note(p, n, "変更")
         elif kind == "変更":
             if not n.get("変更") and not w.get("株数"):
                 if p:
@@ -220,6 +247,12 @@ def build():
                 ps.append(p)
             p["終わり"] = {"状況": "中止", "日": n["日"]}
             note(p, n, "中止")
+            if n.get("新しい枠"):
+                q = new(n, n["新しい枠"], True)
+                q["決議日"], q["理由"] = n["日"], n["理由"]
+                note(q, n, "決議")
+                ps.append(q)
+                p = q  # 消却などの記載は新しい枠のもの
         elif kind in ("状況", "終了", "買付"):
             if p is None:
                 if not w.get("株数") and not w.get("総額"):
@@ -244,9 +277,12 @@ def build():
                         continue
                     if p.get(k) is not None and p[k] != w[k] and k in ("総額", "株数", "終了") and k in ("総額", "終了"):
                         p["変更"].append({"日": n["日"], "項目": k, "前": p[k], "後": w[k], "推定": True})
-                    if k != "方法" or not p.get(k):
+                    if k != "方法" or not p.get(k) or set(p[k].split("・")) < set(w[k].split("・")):
                         p[k] = w[k]
             note(p, n, kind)
+            r = resolved(n, p["開始"])
+            if r and (p["収集前"] and (not p["決議日"] or n.get("途中変更日") == p["決議日"]) or p["開始"] and p["決議日"] and p["決議日"] > p["開始"] >= r):
+                p["決議日"], p["収集前"] = r, True  # 元の決議日が後のお知らせで分かったもの
             if n.get("手入力"):
                 p["手入力"] = True
                 p["変更"] += [c for c in n.get("枠の変更", []) if c not in p["変更"]]
@@ -279,6 +315,8 @@ def build():
                 p = ps[0]
             if p:
                 note(p, n, "訂正")
+                if n.get("訂正後期間"):
+                    p["開始"], p["終了"] = n["訂正後期間"]
                 f = n.get("訂正後")
                 if f and p.get("株数") and abs(f["株数"] / p["株数"] - 1) < 0.5:
                     p["株数"] = f["株数"]
@@ -346,6 +384,7 @@ def build():
     since = (datetime.date.today() - datetime.timedelta(days=45)).isoformat()
     lost = [{"id": a["id"], "日": a["日"], "コード": a["コード"], "会社名": po.short_name((j.get(a["コード"]) or {}).get("名前") or a["会社名_TDnet"])}
             for a in alone if a["日"] >= since]
+    po.save(LINK, link_po(out))
     po.save(OUT, {"generated": gen, "alone": lost[::-1], "deals": out})
     return len(out), alone
 

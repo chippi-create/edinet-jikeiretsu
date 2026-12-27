@@ -36,7 +36,7 @@ on:
         description: "MSワラント：1回で読む届出書の数"
         default: "150"
       po_days:
-        description: "公募・売出：TDnetの一覧を何日さかのぼって見るか（公開は約1か月。40日ほどまで残っている）"
+        description: "公募・売出と自社株買い：TDnetの一覧を何日さかのぼって見るか（公開は約1か月。40日ほどまで残っている）"
         default: "4"
 
 permissions:
@@ -108,6 +108,13 @@ jobs:
           python po.py
         env:
           PO_DAYS: ${{ inputs.po_days || '4' }}
+
+      # 自社株買い（TDnetの適時開示）。一覧とPDFの読み方は po.py と同じ。落ちても他は止めない。
+      - name: fetch share buybacks
+        continue-on-error: true
+        run: python bb.py
+        env:
+          BB_DAYS: ${{ inputs.po_days || '4' }}
 
       - name: build site
         run: python build_site.py

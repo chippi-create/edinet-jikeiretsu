@@ -298,17 +298,19 @@ def main():
         with open(os.path.join(SITE, "jpx.json"), "w", encoding="utf-8") as f:
             json.dump(jp, f, ensure_ascii=False, separators=(",", ":"))
 
-    # 公募増資・売出一覧（po.py が作る data/po.json と、ページ po.html）
-    po_src = os.path.join(HERE, "data", "po.json")
-    if os.path.exists(po_src):
-        with open(po_src, encoding="utf-8") as f:
+    # 公募増資・売出一覧（po.py → data/po.json、po.html）と、自社株買い一覧（bb.py → data/bb.json、bb.html）
+    for name in ("po", "bb"):
+        src = os.path.join(HERE, "data", f"{name}.json")
+        if not os.path.exists(src):
+            continue
+        with open(src, encoding="utf-8") as f:
             body = f.read()
-        with open(os.path.join(SITE, "po.json"), "w", encoding="utf-8") as f:
+        with open(os.path.join(SITE, f"{name}.json"), "w", encoding="utf-8") as f:
             f.write(body)
-        os.makedirs(os.path.join(SITE, "po"), exist_ok=True)
-        with open(os.path.join(HERE, "po.html"), encoding="utf-8") as f:
+        os.makedirs(os.path.join(SITE, name), exist_ok=True)
+        with open(os.path.join(HERE, f"{name}.html"), encoding="utf-8") as f:
             page = f.read()
-        with open(os.path.join(SITE, "po", "index.html"), "w", encoding="utf-8") as f:
+        with open(os.path.join(SITE, name, "index.html"), "w", encoding="utf-8") as f:
             f.write(page)
 
     # 所有者別・大株主の期ごとの記録。2期以上ある会社だけ配る（1期なら最新の表と同じ）。

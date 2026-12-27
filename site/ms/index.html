@@ -79,7 +79,7 @@ tr.open td{background:#EEF4FB}
     数字は届出書の決まった言い回しから機械的に拾っています（AIには読ませていません）。拾えなかった項目は「—」です。
     行をクリックすると、発行概要・会社概要の表（Excelに貼れます）と、発行諸費用の内訳・貸株の内容、元の届出書へのリンクが出ます。必ず元の書類で確かめてください。<br>
     表の基準株価は、届出書にある発行決議日の直前取引日の終値（または算定の基準日の株価）です。株価・時価総額（発行決議日時点）もこの株価で計算しています（時価総額＝株価×届出書の発行済株式総数）。
-    表の希薄化率＝発行予定株数÷議決権株式数（議決権総数×100株）、調達予定額＝当初行使価額×発行予定株数。設立・上場日・事業内容は直近の有価証券報告書、市場・業種は現在の区分です。<br>
+    表の希薄化率＝発行予定株数÷議決権株式数（議決権総数×100株）、調達予定額＝当初行使価額×発行予定株数。設立・上場日・事業内容は直近の有価証券報告書（事業内容はAIによる要約。まだ要約がない会社は報告書の文のまま）、市場・業種は現在の区分です。<br>
     条件決定日がある案件は、行使価額などが後日の訂正届出書で確定します。訂正届出書の数字が読めた場合はそちらを使い、読めなかった場合は届出書の数字のままです。<br>
     評価額＝発行価格（新株予約権1個の払込金額）を1株当たりにした額。発行諸費用率＝発行諸費用の概算額÷払込金額の総額。希薄化率は届出書の記載（議決権ベースを優先）。<br>
     出典：EDINET（金融庁）の有価証券届出書・訂正有価証券届出書。このページは提出書類を加工して作成したもので、金融庁が作成したものではありません。
@@ -216,7 +216,7 @@ function companyRows(d) {
   return [
     ["発行会社名", d.会社名], ["本社所在地", c.本店], ["上場市場", c.市場], ["証券コード", d.コード], ["業種", c.業種],
     ["設立", c.設立], ["上場日", c.上場日], ["株価（発行決議日時点）", p ? `${yen(p)}円${day}` : ""],
-    ["時価総額（発行決議日時点）", cap ? `${yen(cap)}百万円` : ""], ["事業内容", c.事業内容],
+    ["時価総額（発行決議日時点）", cap ? `${yen(cap)}百万円` : ""], ["事業内容", c.事業内容_短 || c.事業内容],
   ].map(([k, v]) => [k, Array(n).fill(has(v) ? String(v) : "—")]);
 }
 
@@ -308,7 +308,8 @@ function sheetsBlock(d) {
     <details class="clauses"><summary>条項の原文を開く（行使価額修正条項・行使指定・停止指定・行使コミット・コール・プット）</summary>
       <div class="sheetbar"><button class="btn lite" data-copy="clauses" hidden>条項の原文をコピー（Excel用）</button><span class="msg" aria-live="polite"></span></div>
       <div class="clausebody"></div></details>
-    <h4>会社概要</h4><div class="sheetscroll">${sheetHTML(s.company)}</div></div>`;
+    <h4>会社概要</h4><div class="sheetscroll">${sheetHTML(s.company)}</div>
+    ${d.会社 && d.会社.事業内容_短 && d.会社.事業内容 ? `<details class="clauses bizsrc"><summary>事業内容の元の文を開く（有価証券報告書）</summary><p>${esc(d.会社.事業内容)}</p></details>` : ""}</div>`;
 }
 
 function detail(d) {
@@ -351,7 +352,7 @@ function render() {
   for (const b of $("tbl").querySelectorAll("[data-copy]")) {
     b.onclick = () => copySheets(b.closest(".sheets").dataset.doc, b.dataset.copy, b.parentElement.querySelector(".msg"));
   }
-  for (const b of $("tbl").querySelectorAll("details.clauses")) {
+  for (const b of $("tbl").querySelectorAll("details.clauses:not(.bizsrc)")) {
     b.ontoggle = () => { if (b.open) openClauses(b, deals.find((x) => x.docID === b.closest(".sheets").dataset.doc)); };
   }
   for (const tr of $("tbl").querySelectorAll("tr.deal")) {

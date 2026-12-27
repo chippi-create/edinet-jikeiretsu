@@ -242,9 +242,15 @@ def company_info(codes):
 def with_info(deals):
     """案件に、発行概要・会社概要の表で使う項目を足す。"""
     info = company_info({d["コード"] for d in deals})
+    # 事業内容の短い要約（AIが有報の「事業の内容」から作り、手で保存したもの）。無い会社は有報の文をそのまま出す
+    short, path = {}, os.path.join(DATA, "biz_short.json")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            short = json.load(f)
     for d in deals:
         x = info.get(d["コード"], {})
         d["会社"] = {k: x.get(k) for k in ("市場", "業種", "設立", "上場日", "事業内容")}
+        d["会社"]["事業内容_短"] = short.get(d["コード"])
         d["会社"]["市場"] = d["会社"]["市場"] or d.pop("市場_届出書", None)
         d["会社"]["本店"] = d.pop("本店", None)
         d.pop("市場_届出書", None)

@@ -283,7 +283,7 @@ def build(st):
     """書類ごとの記録を案件にまとめる。訂正届出書は元の届出書（parentDocID）にひも付け、
     回号の数字が読めていれば訂正後の値を使う（条件決定日の後に数字が確定する型があるため）。"""
     docs = {}
-    for fn in os.listdir(DOC_DIR) if os.path.isdir(DOC_DIR) else []:
+    for fn in sorted(os.listdir(DOC_DIR)) if os.path.isdir(DOC_DIR) else []:  # 並びを環境によらず同じにする
         with open(os.path.join(DOC_DIR, fn), encoding="utf-8") as f:
             j = json.load(f)
         docs[j["meta"]["docID"]] = j
@@ -315,7 +315,7 @@ def build(st):
     for parent, fx in fixes.items():
         if parent in seen or not fx:
             continue
-        v = fx[-1]
+        v = max(fx, key=lambda x: x["meta"]["submitDateTime"] or "")  # 訂正が複数あれば最新のもの
         raw[v["meta"]["docID"]] = v.get("条項の原文") or []
         deals.append({
             "docID": v["meta"]["docID"], "訂正": [], "訂正のみ": True,

@@ -286,6 +286,8 @@ def build():
         if kind == "消却":
             if p:
                 note(p, n, "消却")
+        if p and n.get("手入力"):
+            p["手入力"] = True
         if p and n.get("消却"):
             p["消却"] = True
             p["消却日"] = n.get("消却日") or p.get("消却日")
